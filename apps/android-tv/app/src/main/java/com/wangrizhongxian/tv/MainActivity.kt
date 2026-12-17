@@ -135,26 +135,34 @@ private val playbackModeKey = stringPreferencesKey("playback_mode")
 private val playbackThemeKey = intPreferencesKey("playback_theme")
 private val reducedMotionKey = booleanPreferencesKey("reduced_motion")
 private val playbackIntervalKey = longPreferencesKey("playback_interval_ms")
+private val playbackFrequencyKey = stringPreferencesKey("playback_frequency")
+private const val defaultPlaybackInterval = 14_000L
+private fun validInterval(millis: Long?) = millis?.takeIf { it in 1_000L..86_400_000L } ?: defaultPlaybackInterval
 
 internal data class TvPlaybackPreferences(
   val mode: AlbumPlaybackMode = AlbumPlaybackMode.Auto,
   val themeId: Int = 0,
   val reducedMotion: Boolean = false,
-  val intervalMillis: Long = 14_000,
+  val intervalMillis: Long = defaultPlaybackInterval,
+  val frequency: TvPlaybackFrequency = TvPlaybackFrequency.Loop,
 )
 
 internal fun readPlaybackPreferences(preferences: Preferences): TvPlaybackPreferences = TvPlaybackPreferences(
   mode = AlbumPlaybackMode.entries.firstOrNull { it.name == preferences[playbackModeKey] } ?: AlbumPlaybackMode.Auto,
   themeId = preferences[playbackThemeKey]?.takeIf { it in 0..9 } ?: 0,
   reducedMotion = preferences[reducedMotionKey] ?: false,
-  intervalMillis = (preferences[playbackIntervalKey] ?: 14_000L).coerceAtLeast(14_000L),
+  intervalMillis = validInterval(preferences[playbackIntervalKey]).let {
+    if (preferences[playbackFrequencyKey] == null) it.coerceAtLeast(defaultPlaybackInterval) else it
+  },
+  frequency = TvPlaybackFrequency.entries.firstOrNull { it.name == preferences[playbackFrequencyKey] } ?: TvPlaybackFrequency.Loop,
 )
 
 internal fun writePlaybackPreferences(preferences: MutablePreferences, settings: TvPlaybackPreferences) {
   preferences[playbackModeKey] = settings.mode.name
   preferences[playbackThemeKey] = settings.themeId.takeIf { it in 0..9 } ?: 0
   preferences[reducedMotionKey] = settings.reducedMotion
-  preferences[playbackIntervalKey] = settings.intervalMillis.coerceAtLeast(14_000L)
+  preferences[playbackIntervalKey] = validInterval(settings.intervalMillis)
+  preferences[playbackFrequencyKey] = settings.frequency.name
 }
 
 internal fun playbackVisitAfterSavingPreferences(
@@ -244,6 +252,8 @@ private fun TvMemoryApp() {
   var settingsIndex by remember { mutableIntStateOf(0) }
   var playbackStatusText by remember { mutableStateOf("") }
   var playbackOffline by remember { mutableStateOf(false) }
+  var playbackDay by remember { mutableStateOf(shanghaiPlaybackDate()) }
+  var lastReportedDay by remember(deviceToken) { mutableStateOf<String?>(null) }
   var showLogoutDialog by remember { mutableStateOf(false) }
   var updateUiState by remember { mutableStateOf<TvUpdateUiState>(TvUpdateUiState.Idle) }
   var updateCheckedThisSession by remember { mutableStateOf(false) }
@@ -252,6 +262,22 @@ private fun TvMemoryApp() {
   val activeAlbum = albums.getOrNull(selectedAlbumIndex)
   val activePlaylist = remember(activeAlbum, playlistItems) { activeAlbum?.playbackItems() ?: playlistItems }
   val activeItem = activePlaylist.getOrNull(currentItemIndex)
+  val fixed = remember { context.getSharedPreferences("fixed_photos", Context.MODE_PRIVATE) }
+  fun fixedKey(albumId: String) = "${normalizeApiBase(serverUrl)}\n$username\n$albumId"
+
+  fun startPlayback(album: TvAlbum) {
+    val preferred = if (playbackPreferences.frequency == TvPlaybackFrequency.Fixed) {
+      fixed.getString(fixedKey(album.albumId), null)
+    } else null
+    currentItemIndex = playbackStartIndex(album.items, playbackPreferences, shanghaiPlaybackDate(), preferred)
+    selectedQueueIndex = currentItemIndex
+    playbackStatusText = ""
+    playbackSessionSeed = playbackSessionSeed.nextPlaybackSessionSeed()
+    visitNonce++
+    playbackSession.clear()
+    renderCache.clear()
+    screen = TvAppScreen.Player
+  }
 
   fun savePlaybackPreferences(settings: TvPlaybackPreferences) {
     if (savingPlaybackPreferences) return
@@ -261,6 +287,21 @@ private fun TvMemoryApp() {
       try {
         val saved = context.settingsDataStore.edit { writePlaybackPreferences(it, settings) }
         val savedPreferences = readPlaybackPreferences(saved)
+        if (savedPreferences.mode != playbackPreferences.mode) {
+          val paused = renderCache.paused
+          renderCache.clear()
+          renderCache.paused = paused
+        }
+        val album = albums.getOrNull(selectedAlbumIndex)
+        if (album != null && savedPreferences != playbackPreferences) {
+          val preferredId = album.items.getOrNull(currentItemIndex)?.photoId
+          currentItemIndex = playbackStartIndex(album.items, savedPreferences, shanghaiPlaybackDate(), preferredId,
+            renderCache.failures(savedPreferences.mode))
+          selectedQueueIndex = currentItemIndex
+          if (savedPreferences.frequency == TvPlaybackFrequency.Fixed) {
+            fixed.edit().putString(fixedKey(album.albumId), album.items.getOrNull(currentItemIndex)?.photoId).apply()
+          }
+        }
         visitNonce = playbackVisitAfterSavingPreferences(visitNonce, playbackPreferences, savedPreferences)
         playbackPreferences = savedPreferences
         playbackPreferencesMessage = "播放设置已保存"
@@ -424,6 +465,11 @@ private fun TvMemoryApp() {
   }
 
   fun reportCurrentPlayback(item: TvPlaylistItem, skipped: Boolean = false) {
+    if (playbackPreferences.frequency == TvPlaybackFrequency.Fixed) {
+      fixed.edit().putString(fixedKey(item.albumId), item.photoId).apply()
+    }
+    if (playbackOffline) return
+    lastReportedDay = shanghaiPlaybackDate()
     val reportingToken = deviceToken
     scope.launch {
       val result = reportPlayRecord(serverUrl, reportingToken, item, skipped, httpClient)
@@ -535,12 +581,7 @@ private fun TvMemoryApp() {
         if (selectedAlbum == null || selectedAlbum.items.isEmpty()) {
           screen = TvAppScreen.EmptyPlaylist
         } else {
-          playbackStatusText = ""
-          playbackSessionSeed = playbackSessionSeed.nextPlaybackSessionSeed()
-          visitNonce++
-          playbackSession.clear()
-          renderCache.clear()
-          screen = TvAppScreen.Player
+          startPlayback(selectedAlbum)
         }
       }
       if (!updateCheckedThisSession) {
@@ -590,12 +631,40 @@ private fun TvMemoryApp() {
     }
   }
 
-  LaunchedEffect(screen, deviceToken, serverUrl) {
+  // A repeated daily slot can keep the same decoded frame across midnight.
+  // Report it once for the new day without restarting the image or its clock.
+  LaunchedEffect(screen, playbackDay, playbackOffline, foregroundVisible) {
+    if (screen == TvAppScreen.Player && foregroundVisible && !playbackOffline &&
+      playbackPreferences.frequency == TvPlaybackFrequency.Daily && lastReportedDay != playbackDay &&
+      activeItem != null && playbackSession.ready &&
+      playbackSession.currentIdentity == AlbumSceneIdentity(activeItem.albumId, activeItem.photoId, visitNonce)) {
+      reportCurrentPlayback(activeItem)
+    }
+  }
+  LaunchedEffect(screen, deviceToken, serverUrl, foregroundVisible) {
     val refreshPlayback = screen in setOf(TvAppScreen.Player, TvAppScreen.Queue, TvAppScreen.Settings)
     if ((!refreshPlayback && screen != TvAppScreen.AlbumSelection) || deviceToken.isBlank()) return@LaunchedEffect
     val refreshingToken = deviceToken
     while (true) {
-      delay(30_000L)
+      if (playbackDay == shanghaiPlaybackDate()) {
+        // Wake at Shanghai midnight even on a TV configured for another time zone.
+        val untilMidnight = 86_400_000L - (System.currentTimeMillis() + 28_800_000L).mod(86_400_000L)
+        delay(minOf(30_000L, untilMidnight))
+      }
+      val today = shanghaiPlaybackDate()
+      if (today != playbackDay) {
+        playbackDay = today
+        if (refreshPlayback && playbackPreferences.frequency == TvPlaybackFrequency.Daily) {
+          val items = albums.getOrNull(selectedAlbumIndex)?.items.orEmpty()
+          val next = playbackStartIndex(items, playbackPreferences, today, items.getOrNull(currentItemIndex)?.photoId,
+            renderCache.failures(playbackPreferences.mode))
+          if (currentItemIndex != next) {
+            currentItemIndex = next
+            if (screen != TvAppScreen.Queue) selectedQueueIndex = next
+            visitNonce++
+          }
+        }
+      }
       val albumsResult = fetchAlbums(serverUrl, deviceToken, httpClient)
       if (deviceToken != refreshingToken) return@LaunchedEffect
       if (!albumsResult.ok) {
@@ -605,7 +674,7 @@ private fun TvMemoryApp() {
         }
         statusText = albumsResult.message
         playbackOffline = true
-        playbackStatusText = "播放服务暂时不可用，保留当前画面并自动重试"
+        playbackStatusText = "暂时离线，使用本机缓存并自动重连"
         continue
       }
 
@@ -642,7 +711,7 @@ private fun TvMemoryApp() {
             return@LaunchedEffect
           }
           playbackOffline = true
-          playbackStatusText = "播放服务暂时不可用，保留当前画面并自动重试"
+          playbackStatusText = "暂时离线，使用本机缓存并自动重连"
           continue
         }
         val currentPhoto = albums.getOrNull(selectedAlbumIndex)?.items?.getOrNull(currentItemIndex)
@@ -650,17 +719,22 @@ private fun TvMemoryApp() {
         val queuedPhotoId = albums.getOrNull(selectedAlbumIndex)?.items?.getOrNull(selectedQueueIndex)?.photoId
         val authorizedPhotoIds = detail.album.items.map { it.photoId }.toSet()
         playbackSession.retainAuthorized(selectedAlbumId, authorizedPhotoIds)
-        val updatedPhoto = detail.album.items.firstOrNull { it.photoId == currentPhotoId }
-        if (currentPhoto != null && (updatedPhoto == null || currentPhoto.posterCopy != updatedPhoto.posterCopy ||
-            (playbackPreferences.mode == AlbumPlaybackMode.Auto && currentPhoto.posterChanged(updatedPhoto)))) {
+        val mode = playbackPreferences.mode
+        if (playbackOffline) renderCache.resetFailures()
+        val nextIndex = playbackStartIndex(detail.album.items, playbackPreferences, today, currentPhotoId, renderCache.failures(mode))
+        val updatedPhoto = detail.album.items.getOrNull(nextIndex)
+        if (currentPhoto != null && (updatedPhoto == null || currentPhoto.photoId != updatedPhoto.photoId ||
+            (playbackOffline && !playbackSession.ready) || currentPhoto.posterCopy != updatedPhoto.posterCopy ||
+            ((mode == AlbumPlaybackMode.Auto || mode == AlbumPlaybackMode.StaticPoster) &&
+              (currentPhoto.posterChanged(updatedPhoto) || currentPhoto.hasPoster != updatedPhoto.hasPoster)))) {
           val wasPaused = renderCache.paused
           playbackSession.clear()
-          renderCache.clear()
+          renderCache.clear(keepFailures = true)
           renderCache.paused = wasPaused
           visitNonce++
         }
         refreshedAlbums = refreshedAlbums.map { if (it.albumId == selectedAlbumId) detail.album else it }
-        currentItemIndex = refreshedPhotoIndex(detail.album.items, currentPhotoId)
+        currentItemIndex = nextIndex
         selectedQueueIndex = if (screen == TvAppScreen.Queue) refreshedPhotoIndex(detail.album.items, queuedPhotoId) else currentItemIndex
         if (detail.album.items.isEmpty()) screen = TvAppScreen.EmptyPlaylist
         playbackStatusText = "播放列表已更新"
@@ -729,10 +803,7 @@ private fun TvMemoryApp() {
     currentItemIndex = 0
 
     if (album.items.isNotEmpty()) {
-      playbackStatusText = ""
-      playbackSessionSeed = playbackSessionSeed.nextPlaybackSessionSeed()
-      visitNonce++
-      screen = TvAppScreen.Player
+      startPlayback(album)
       return
     }
 
@@ -762,24 +833,14 @@ private fun TvMemoryApp() {
       if (detailResult.album.items.isEmpty()) {
         screen = TvAppScreen.EmptyPlaylist
       } else {
-        playbackStatusText = ""
-        playbackSessionSeed = playbackSessionSeed.nextPlaybackSessionSeed()
-        visitNonce++
-        screen = TvAppScreen.Player
+        startPlayback(detailResult.album)
       }
     }
   }
 
-  fun showNextItem(skipped: Boolean) {
-    if (activePlaylist.isEmpty() || (!skipped && playbackOffline)) return
-    currentItemIndex = (currentItemIndex + 1) % activePlaylist.size
-    visitNonce++
-    selectedQueueIndex = currentItemIndex
-  }
-
-  fun showPreviousItem() {
-    if (activePlaylist.isEmpty()) return
-    currentItemIndex = if (currentItemIndex == 0) activePlaylist.lastIndex else currentItemIndex - 1
+  fun movePlayback(manual: Boolean, previous: Boolean = false) {
+    currentItemIndex = playbackStepIndex(activePlaylist, currentItemIndex, playbackPreferences,
+      renderCache.failures(playbackPreferences.mode), manual, previous) ?: return
     visitNonce++
     selectedQueueIndex = currentItemIndex
   }
@@ -854,22 +915,25 @@ private fun TvMemoryApp() {
 
     TvAppScreen.Player -> activeItem?.let { item ->
       TvPhotoPlayerScreen(
-        autoplayEnabled = !playbackOffline,
+        autoplayEnabled = playbackPreferences.frequency.timed && activePlaylist.any {
+          it.photoId != item.photoId && it.playable(playbackPreferences.mode, renderCache.failures(playbackPreferences.mode))
+        },
+        offline = playbackOffline,
         currentIndex = currentItemIndex,
         imageLoader = imageLoader,
         item = item,
         itemCount = activePlaylist.size,
         items = activePlaylist,
-        onAutoNext = { showNextItem(skipped = false) },
+        onAutoNext = { movePlayback(manual = false) },
         onBack = { screen = TvAppScreen.AlbumSelection },
-        onNext = { showNextItem(skipped = true) },
+        onNext = { movePlayback(manual = true) },
         onOpenQueue = ::openQueueAtCurrent,
         onOpenSettings = {
           settingsIndex = 0
           screen = TvAppScreen.Settings
         },
         onSelectPlaybackMode = { mode -> savePlaybackPreferences(playbackPreferences.copy(mode = mode)) },
-        onPrevious = ::showPreviousItem,
+        onPrevious = { movePlayback(manual = true, previous = true) },
         onPhotoReady = { readyItem -> reportCurrentPlayback(readyItem) },
         playbackSession = playbackSession,
         renderCache = renderCache,
@@ -1442,6 +1506,7 @@ private fun TvBackendLoginScreen(
 @Composable
 private fun TvPhotoPlayerScreen(
   autoplayEnabled: Boolean,
+  offline: Boolean,
   currentIndex: Int,
   imageLoader: ImageLoader,
   item: TvPlaylistItem,
@@ -1467,6 +1532,8 @@ private fun TvPhotoPlayerScreen(
 ) {
   return MemoryExhibitionPlayer(
     autoplayEnabled = autoplayEnabled,
+    offline = offline,
+    frequency = playbackPreferences.frequency,
     currentIndex = currentIndex,
     imageLoader = imageLoader,
     item = item,
@@ -1892,6 +1959,10 @@ data class TvPlaylistItem(
   val posterCopy: TvPosterCopy? = null,
   val dateLabel: String = "",
   val capturePlace: String = "",
+  val dailyDate: String? = null,
+  val dailyIndex: Int? = null,
+  val dailySchedule: List<TvDailySlot> = emptyList(),
+  val posterReady: Boolean? = null,
 ) {
   val silent: Boolean get() = posterCopy?.style == "silent"
   val playbackDate: String
@@ -2066,6 +2137,14 @@ internal suspend fun fetchAlbumDetail(
   }
 }
 
+internal fun playbackRecordBody(item: TvPlaylistItem, skipped: Boolean) =
+  JSONObject()
+    .put("durationSeconds", (item.durationMs / 1000).toInt().coerceAtLeast(1))
+    .put("photoId", item.photoId)
+    .apply { if (item.albumId.startsWith("play_")) put("albumId", item.albumId) }
+    .put("policyId", "policy_demo_family")
+    .put("skipped", skipped)
+
 private suspend fun reportPlayRecord(
   serverUrl: String,
   deviceToken: String,
@@ -2074,14 +2153,7 @@ private suspend fun reportPlayRecord(
   httpClient: OkHttpClient,
 ): PlayRecordResult = withContext(Dispatchers.IO) {
   val apiBase = normalizeApiBase(serverUrl)
-  val durationSeconds = (item.durationMs / 1000).toInt().coerceAtLeast(1)
-  val body = JSONObject()
-    .put("durationSeconds", durationSeconds)
-    .put("photoId", item.photoId)
-    .put("policyId", "policy_demo_family")
-    .put("skipped", skipped)
-    .toString()
-
+  val body = playbackRecordBody(item, skipped).toString()
   try {
     val request = Request.Builder()
       .url("$apiBase/device/play-record")
@@ -2244,6 +2316,10 @@ fun parsePlaylistItem(apiBase: String, json: JSONObject): TvPlaylistItem {
     posterImageUrl = poster?.let { resolveApiUrl(apiBase, it) }.orEmpty(),
     posterText = if (poster != null) posterText.ifEmpty { if (posterCopy == null) "" else ai?.optString("comment").orEmpty() } else "",
     posterCopy = posterCopy,
+    dailyDate = parsePlaybackDate(json.opt("dailyDate")),
+    dailyIndex = json.optInt("dailyIndex", -1).takeIf { it >= 0 },
+    dailySchedule = parseDailySchedule(json.optJSONArray("dailySchedule")),
+    posterReady = json.opt("posterReady") as? Boolean,
     dateLabel = (json.opt("dateLabel") as? String).orEmpty(),
     capturePlace = (json.opt("capturePlace") as? String).orEmpty(),
   )

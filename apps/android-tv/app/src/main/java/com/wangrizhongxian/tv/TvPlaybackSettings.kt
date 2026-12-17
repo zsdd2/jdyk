@@ -51,7 +51,18 @@ import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import coil3.ImageLoader
 
-private val settingLabels = listOf("照片运动", "文字风格", "减少动态", "基础停留")
+private val settingLabels = listOf("播放频率", "画面模式", "文字风格", "减少动态", "切换间隔", "间隔单位")
+
+internal fun playbackIntervalFromInput(value: String, minutes: Boolean): Long? {
+  val amount = value.takeIf { it.isNotEmpty() && it.all(Char::isDigit) }?.toLongOrNull() ?: return null
+  val maximum = if (minutes) 1_440L else 86_400L
+  return amount.takeIf { it in 1..maximum }?.times(if (minutes) 60_000L else 1_000L)
+}
+
+internal fun adjustedPlaybackInterval(current: Long, direction: Int, minutes: Boolean): Long {
+  val unit = if (minutes) 60_000L else 1_000L
+  return (current + direction.toLong() * unit).coerceIn(unit, 86_400_000L)
+}
 private enum class SettingsAction(val label: String) {
   Save("保存设置"), Back("返回"), Refresh("刷新相册"), Update("检查更新"),
 }
@@ -75,10 +86,9 @@ internal fun TvPlaybackSettingsScreen(
   val firstAction = settingLabels.size
   val targets = remember { List(firstAction + SettingsAction.entries.size) { BringIntoViewRequester() } }
   val current = selectedIndex.coerceIn(targets.indices)
-  val intervals = remember(preferences.intervalMillis) {
-    (listOf(14_000L, 20_000L, 30_000L, 45_000L, 60_000L, 120_000L) + preferences.intervalMillis).distinct().sorted()
-  }
   var draft by remember(preferences) { mutableStateOf(preferences) }
+  var intervalMinutes by remember(preferences) { mutableStateOf(preferences.intervalMillis % 60_000L == 0L) }
+  var editingInterval by remember { mutableStateOf(false) }
   var showSaveResult by remember { mutableStateOf(false) }
   var pendingExit by remember { mutableStateOf<SettingsAction?>(null) }
   val enabled = !saving && pendingExit == null
@@ -95,12 +105,21 @@ internal fun TvPlaybackSettingsScreen(
     showSaveResult = false
     draft = when (index) {
       0 -> {
+        val frequencies = TvPlaybackFrequency.entries
+        draft.copy(frequency = frequencies[(draft.frequency.ordinal + direction).mod(frequencies.size)])
+      }
+      1 -> {
         val modes = AlbumPlaybackMode.entries
         draft.copy(mode = modes[(draft.mode.ordinal + direction).mod(modes.size)])
       }
-      1 -> draft.copy(themeId = (draft.themeId + direction).mod(albumThemes.size + 1))
-      2 -> draft.copy(reducedMotion = !draft.reducedMotion)
-      3 -> draft.copy(intervalMillis = intervals[(intervals.indexOf(draft.intervalMillis) + direction).mod(intervals.size)])
+      2 -> draft.copy(themeId = (draft.themeId + direction).mod(albumThemes.size + 1))
+      3 -> draft.copy(reducedMotion = !draft.reducedMotion)
+      4 -> draft.copy(intervalMillis = adjustedPlaybackInterval(draft.intervalMillis, direction, intervalMinutes))
+      5 -> {
+        intervalMinutes = !intervalMinutes
+        val unit = if (intervalMinutes) 60_000L else 1_000L
+        draft.copy(intervalMillis = ((draft.intervalMillis + unit - 1) / unit * unit).coerceAtMost(86_400_000L))
+      }
       else -> draft
     }
   }
@@ -142,12 +161,22 @@ internal fun TvPlaybackSettingsScreen(
         AlbumPlaybackMode.SlowPan -> "慢推拉"
         AlbumPlaybackMode.Gallery -> "空间画廊"
         AlbumPlaybackMode.Split -> "动态分屏"
+        AlbumPlaybackMode.StaticPoster -> "静态海报"
+        AlbumPlaybackMode.StaticOriginal -> "原图静态"
+      }
+      val frequency = when (draft.frequency) {
+        TvPlaybackFrequency.Daily -> "每日一张"
+        TvPlaybackFrequency.Loop -> "顺序循环"
+        TvPlaybackFrequency.Random -> "随机播放"
+        TvPlaybackFrequency.Fixed -> "固定当前"
       }
       val values = listOf(
+        frequency,
         mode,
         albumThemes.firstOrNull { it.id == draft.themeId }?.name ?: "自动",
         if (draft.reducedMotion) "开启" else "关闭",
-        "${draft.intervalMillis / 1000} 秒",
+        "${draft.intervalMillis / if (intervalMinutes) 60_000 else 1_000}",
+        if (intervalMinutes) "分钟" else "秒",
       )
       LaunchedEffect(current, draft, maxHeight, columns) { targets[current].bringIntoView() }
       Column(
@@ -184,7 +213,9 @@ internal fun TvPlaybackSettingsScreen(
               }
               Key.DirectionCenter, Key.Enter, Key.NumPadEnter -> {
                 if (shouldHandleTvActivation(event.type)) {
-                  if (editing) changeValue(current, 1) else activate(SettingsAction.entries[current - firstAction])
+                  if (current == 4) editingInterval = true
+                  else if (editing) changeValue(current, 1)
+                  else activate(SettingsAction.entries[current - firstAction])
                 }
                 true
               }
@@ -208,7 +239,7 @@ internal fun TvPlaybackSettingsScreen(
           )
         }
         BasicText(
-          if (editing) "上下选择 · 左右调整 · 长文会延长停留" else "方向键选择 · 确定执行",
+          if (editing) "上下选择 · 左右调整 · 间隔按确定输入" else "方向键选择 · 确定执行",
           style = TextStyle(color = mutedText, fontSize = 13.sp),
         )
         Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(spacing)) {
@@ -221,8 +252,20 @@ internal fun TvPlaybackSettingsScreen(
               enabled = enabled,
               modifier = Modifier.bringIntoViewRequester(targets[index]),
               change = { changeValue(index, it) },
+              activate = if (index == 4) ({
+                setSelectedIndex(index)
+                editingInterval = true
+              }) else null,
             )
           }
+          BasicText(
+            when (draft.frequency) {
+              TvPlaybackFrequency.Daily -> "每日按当日计划播放一张，切换间隔不生效。"
+              TvPlaybackFrequency.Fixed -> "保持当前照片，切换间隔不生效。"
+              else -> "切换间隔支持 1 秒到 24 小时，可输入任意整数秒或分钟。"
+            },
+            style = TextStyle(color = mutedText, fontSize = 13.sp),
+          )
           SettingsAction.entries.chunked(columns).forEach { actions ->
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(spacing)) {
               actions.forEach { action ->
@@ -244,6 +287,16 @@ internal fun TvPlaybackSettingsScreen(
       }
     }
   }
+  if (editingInterval) PlaybackIntervalDialog(
+    intervalMillis = draft.intervalMillis,
+    minutes = intervalMinutes,
+    onCancel = { editingInterval = false },
+    onApply = {
+      draft = draft.copy(intervalMillis = it)
+      showSaveResult = false
+      editingInterval = false
+    },
+  )
   pendingExit?.let { action ->
     DiscardPlaybackChanges(
       refresh = action == SettingsAction.Refresh,
@@ -265,6 +318,7 @@ private fun PlaybackValueRow(
   enabled: Boolean,
   modifier: Modifier,
   change: (Int) -> Unit,
+  activate: (() -> Unit)? = null,
 ) {
   val shape = RoundedCornerShape(5.dp)
   Row(
@@ -275,7 +329,7 @@ private fun PlaybackValueRow(
       .border(if (active) 2.dp else 1.dp, if (active) accent else stroke, shape)
       .semantics { selected = active }
       .focusProperties { canFocus = false }
-      .clickable(enabled = enabled, role = Role.Button) { change(1) }
+      .clickable(enabled = enabled, role = Role.Button) { activate?.invoke() ?: change(1) }
       .padding(start = if (compact) 10.dp else 18.dp),
     verticalAlignment = Alignment.CenterVertically,
   ) {
@@ -301,6 +355,99 @@ private fun PlaybackValueArrow(symbol: String, description: String, enabled: Boo
     contentAlignment = Alignment.Center,
   ) {
     BasicText(symbol, style = TextStyle(color = if (enabled) accent else softText, fontSize = 26.sp))
+  }
+}
+
+@Composable
+private fun PlaybackIntervalDialog(
+  intervalMillis: Long,
+  minutes: Boolean,
+  onCancel: () -> Unit,
+  onApply: (Long) -> Unit,
+) {
+  val digitCount = if (minutes) 4 else 5
+  var digits by remember { mutableStateOf((intervalMillis / if (minutes) 60_000L else 1_000L).toString().padStart(digitCount, '0')) }
+  var selectedDigit by remember { mutableStateOf(digitCount - 1) }
+  val value = playbackIntervalFromInput(digits, minutes)
+  val focus = remember { FocusRequester() }
+  fun setDigit(number: Int) {
+    if (selectedDigit !in digits.indices) return
+    digits = digits.toCharArray().also { it[selectedDigit] = ('0'.code + number.mod(10)).toChar() }.concatToString()
+  }
+  fun adjust(direction: Int) {
+    if (selectedDigit in digits.indices) setDigit(digits[selectedDigit].digitToInt() + direction)
+  }
+  Dialog(onDismissRequest = onCancel, properties = DialogProperties(dismissOnClickOutside = false)) {
+    LaunchedEffect(Unit) { focus.requestFocusWhenReady() }
+    Column(
+      Modifier.widthIn(max = 420.dp).fillMaxWidth()
+        .background(deepBg, RoundedCornerShape(7.dp))
+        .border(1.dp, stroke, RoundedCornerShape(7.dp))
+        .focusRequester(focus)
+        .onPreviewKeyEvent { event ->
+          val number = event.nativeKeyEvent.keyCode - android.view.KeyEvent.KEYCODE_0
+          when {
+            number in 0..9 -> {
+              if (shouldHandleTvActivation(event.type) && selectedDigit in digits.indices) {
+                setDigit(number)
+                selectedDigit = (selectedDigit + 1).coerceAtMost(digits.lastIndex)
+              }
+              true
+            }
+            event.key == Key.DirectionLeft || event.key == Key.DirectionRight -> {
+              if (shouldHandleTvFocusMove(event.type)) {
+                selectedDigit = (selectedDigit + if (event.key == Key.DirectionLeft) -1 else 1).coerceIn(0, digitCount + 1)
+              }
+              true
+            }
+            event.key == Key.DirectionUp || event.key == Key.DirectionDown -> {
+              if (shouldHandleTvFocusMove(event.type)) adjust(if (event.key == Key.DirectionUp) 1 else -1)
+              true
+            }
+            event.key == Key.DirectionCenter || event.key == Key.Enter || event.key == Key.NumPadEnter -> {
+              if (shouldHandleTvActivation(event.type)) when (selectedDigit) {
+                digitCount -> value?.let(onApply)
+                digitCount + 1 -> onCancel()
+                else -> adjust(1)
+              }
+              true
+            }
+            event.key == Key.Back -> {
+              if (shouldHandleTvActivation(event.type)) onCancel()
+              true
+            }
+            else -> false
+          }
+        }
+        .focusable()
+        .verticalScroll(rememberScrollState()).padding(16.dp),
+      verticalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+      BasicText("输入间隔（${if (minutes) "分钟" else "秒"}）",
+        style = TextStyle(color = warmText, fontSize = 19.sp, fontWeight = FontWeight.SemiBold))
+      BasicText("左右选位 · 上下改数字 · 确定加一\n触摸数字选位，使用 − / ＋ 调整",
+        style = TextStyle(color = mutedText, fontSize = 13.sp))
+      Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+        digits.forEachIndexed { index, digit ->
+          PlaybackActionButton(digit.toString(), selectedDigit == index, Modifier.weight(1f)) { selectedDigit = index }
+        }
+      }
+      Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        PlaybackActionButton("−", false, Modifier.weight(1f), enabled = selectedDigit in digits.indices) { adjust(-1) }
+        PlaybackActionButton("＋", false, Modifier.weight(1f), enabled = selectedDigit in digits.indices) { adjust(1) }
+      }
+      BasicText(
+        if (value == null) "请输入 1–${if (minutes) "1440 分钟" else "86400 秒"}"
+        else "间隔 ${digits.toLong()} ${if (minutes) "分钟" else "秒"}",
+        style = TextStyle(color = if (value == null) accent else mutedText, fontSize = 14.sp),
+      )
+      Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        PlaybackActionButton("应用", selectedDigit == digitCount, Modifier.weight(1f), primary = true, enabled = value != null) {
+          value?.let(onApply)
+        }
+        PlaybackActionButton("取消", selectedDigit == digitCount + 1, Modifier.weight(1f), onClick = onCancel)
+      }
+    }
   }
 }
 

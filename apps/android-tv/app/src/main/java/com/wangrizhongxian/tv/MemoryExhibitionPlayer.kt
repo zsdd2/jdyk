@@ -44,8 +44,6 @@ import coil3.ImageLoader
 import coil3.BitmapImage
 import coil3.compose.AsyncImage
 import coil3.compose.asPainter
-import coil3.request.ImageRequest
-import coil3.request.allowHardware
 import coil3.request.SuccessResult
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.async
@@ -59,10 +57,10 @@ import kotlin.math.cos
 import kotlin.math.min
 
 internal data class AlbumDecodedPhoto(val item: TvPlaylistItem, val painter: Painter, val width: Int, val height: Int, val bitmap: Bitmap?)
-internal data class AlbumPosterFrame(
+internal data class AlbumStillFrame(
   val identity: AlbumSceneIdentity,
   val image: ImageBitmap,
-  val durationMillis: Long,
+  val original: Boolean,
 )
 
 internal data class AlbumRenderedScene(
@@ -88,18 +86,24 @@ internal data class AlbumRenderedScene(
 // Owned by the host: visiting settings/queue retains decoded images and the measured scene.
 internal class AlbumRenderCache {
   val splitSeed: Int = kotlin.random.Random.nextInt()
-  var poster: AlbumPosterFrame? by mutableStateOf(null)
+  var still: AlbumStillFrame? by mutableStateOf(null)
   var current: AlbumRenderedScene? by mutableStateOf(null)
   var previous: AlbumRenderedScene? by mutableStateOf(null)
   var previousElapsed: Long = 0
   var currentElapsed: Long = 0
   var paused: Boolean = false
   val failedPhotos = mutableSetOf<String>()
-  fun clear() {
-    poster = null
+  val failedPosters = mutableSetOf<String>()
+  fun failures(mode: AlbumPlaybackMode) = if (mode == AlbumPlaybackMode.StaticPoster) failedPosters else failedPhotos
+  fun resetFailures() {
+    failedPhotos.clear()
+    failedPosters.clear()
+  }
+  fun clear(keepFailures: Boolean = false) {
+    still = null
     current = null
     previous = null
-    failedPhotos.clear()
+    if (!keepFailures) resetFailures()
     currentElapsed = 0
     previousElapsed = 0
     paused = false
@@ -109,6 +113,8 @@ internal class AlbumRenderCache {
 @Composable
 internal fun MemoryExhibitionPlayer(
   autoplayEnabled: Boolean,
+  offline: Boolean,
+  frequency: TvPlaybackFrequency,
   currentIndex: Int,
   imageLoader: ImageLoader,
   item: TvPlaylistItem,
@@ -142,13 +148,14 @@ internal fun MemoryExhibitionPlayer(
   val identity = AlbumSceneIdentity(item.albumId, item.photoId, visitNonce)
   val authorized = items.filter { it.albumId == item.albumId }.map { it.photoId }.toSet()
   val snapshot = playbackSession.select(item, visitNonce, authorized) ?: return
-  val hasPosters = items.any { it.albumId == item.albumId && it.posterImageUrl.isNotBlank() }
+  val hasPosters = items.any { it.albumId == item.albumId && it.hasPoster }
   val controls = remember { AlbumPlayerControls(hasPosters) }
   LaunchedEffect(hasPosters) { controls.updatePosters(hasPosters) }
   val currentItem by rememberUpdatedState(item)
   val currentItems by rememberUpdatedState(items)
   val currentAuthorized by rememberUpdatedState(authorized)
   val currentAutoNext by rememberUpdatedState(onAutoNext)
+  val currentNext by rememberUpdatedState(onNext)
   val currentPhotoReady by rememberUpdatedState(onPhotoReady)
   val currentAutoplay by rememberUpdatedState(autoplayEnabled)
   val foreground by rememberUpdatedState(foregroundVisible)
@@ -199,7 +206,7 @@ internal fun MemoryExhibitionPlayer(
       AlbumControl.Queue -> onOpenQueue()
       AlbumControl.Exit -> onBack()
       AlbumControl.Retry -> {
-        renderCache.failedPhotos.remove(item.photoId)
+        renderCache.resetFailures()
         loadFailed = false
         retry++
       }
@@ -219,42 +226,63 @@ internal fun MemoryExhibitionPlayer(
     val heightPixels = with(density) { maxHeight.toPx() }
     val actualScale = min(widthPixels / 1920f, heightPixels / 1080f)
     val viewport = IntSize(widthPixels.toInt(), heightPixels.toInt())
-    LaunchedEffect(identity, retry, viewport, measurer) {
-      if (renderCache.poster?.identity == identity && playbackSession.ready) return@LaunchedEffect
+    LaunchedEffect(identity, retry, viewport, measurer, offline) {
+      if (renderCache.still?.identity == identity && playbackSession.ready) return@LaunchedEffect
       if (renderCache.current?.identity == identity && renderCache.current?.viewport == viewport && playbackSession.ready) return@LaunchedEffect
       loadFailed = false
-      val cachedAlbum = (renderCache.poster?.identity ?: renderCache.current?.identity)?.albumId
+      val cachedAlbum = (renderCache.still?.identity ?: renderCache.current?.identity)?.albumId
       if (cachedAlbum != null && cachedAlbum != identity.albumId) renderCache.clear()
       val source = currentItems.filter { it.albumId == identity.albumId }.distinctBy { it.photoId }
       val index = source.indexOfFirst { it.photoId == identity.photoId }
       val neighbors = if (index >= 0) (1 until source.size).take(2).map { source[(index + it) % source.size] } else emptyList()
-      if (playbackMode == AlbumPlaybackMode.Auto && snapshot.posterImageUrl.isNotBlank()) {
-        fun posterRequest(url: String) = ImageRequest.Builder(context)
-          .data(url).size(1920, 1080).allowHardware(false).build()
+      val original = playbackMode == AlbumPlaybackMode.StaticOriginal
+      val strictPoster = playbackMode == AlbumPlaybackMode.StaticPoster
+      if (playbackMode.isStatic || (playbackMode == AlbumPlaybackMode.Auto && snapshot.hasPoster)) {
+        fun stillUrl(photo: TvPlaylistItem): String? = when {
+          original -> photo.originalImageUrl.ifBlank { photo.displayImageUrl }.takeIf { it.isNotBlank() }
+          photo.playable(AlbumPlaybackMode.StaticPoster, renderCache.failedPosters) -> photo.posterImageUrl
+          else -> null
+        }
+        fun stillRequest(url: String) = playbackImageRequest(context, url, 1920, 1080, offline)
+        val url = stillUrl(currentItem)
         val image = try {
-          val result = withTimeoutOrNull(4_000) { imageLoader.execute(posterRequest(snapshot.posterImageUrl)) }
+          val result = url?.let { withTimeoutOrNull(if (original) 10_000 else 4_000) { imageLoader.execute(stillRequest(it)) } }
           ((result as? SuccessResult)?.image as? BitmapImage)?.bitmap
         } catch (cancelled: CancellationException) { throw cancelled } catch (_: Exception) { null }
-        if (image != null && image.width == 1920 && image.height == 1080) {
+        if (identity != playbackSession.currentIdentity || item.photoId !in currentAuthorized) return@LaunchedEffect
+        if (image != null && (original || (image.width == 1920 && image.height == 1080))) {
           if (!playbackSession.markReady(identity, emptyList(), currentAuthorized,
               replaceReadyLayout = renderCache.current?.identity == identity)) return@LaunchedEffect
-          val duration = maxOf(intervalMillis, snapshot.durationMs)
           renderCache.previous = null
           renderCache.current = null
           renderCache.currentElapsed = 0
-          renderCache.poster = AlbumPosterFrame(identity, image.asImageBitmap(), duration)
+          renderCache.still = AlbumStillFrame(identity, image.asImageBitmap(), original)
           renderCache.failedPhotos.remove(identity.photoId)
-          currentPhotoReady(snapshot.copy(durationMs = duration))
-          if (BuildConfig.DEBUG) Log.d("AlbumPlayback", "ready photo=${identity.photoId} visit=${identity.nonce} mode=Poster duration=$duration reference=false")
-          neighbors.firstOrNull()?.takeIf { it.photoId in currentAuthorized && it.posterImageUrl.isNotBlank() }
-            ?.let { imageLoader.enqueue(posterRequest(it.posterImageUrl)) }
+          currentPhotoReady(snapshot.copy(durationMs = intervalMillis))
+          if (BuildConfig.DEBUG) Log.d("AlbumPlayback", "ready photo=${identity.photoId} visit=${identity.nonce} mode=$playbackMode duration=$intervalMillis reference=false")
+          if (!offline && frequency != TvPlaybackFrequency.Fixed) {
+            val tomorrow = shanghaiPlaybackDate(System.currentTimeMillis() + 86_400_000L)
+            val next = if (frequency == TvPlaybackFrequency.Daily) source.firstOrNull { it.slotOn(tomorrow) == 0 }
+              else neighbors.firstOrNull { stillUrl(it) != null }
+            next?.takeIf { it.photoId != identity.photoId && it.photoId in currentAuthorized }
+              ?.let(::stillUrl)?.let { imageLoader.enqueue(stillRequest(it)) }
+          }
+          return@LaunchedEffect
+        }
+        if (strictPoster || original) {
+          if (strictPoster) {
+            if (url != null) renderCache.failedPosters.add(snapshot.posterKey)
+          } else renderCache.failedPhotos.add(identity.photoId)
+          renderCache.still = null
+          loadFailed = true
+          if (strictPoster || currentAutoplay) currentNext()
           return@LaunchedEffect
         }
       }
       suspend fun decode(photo: TvPlaylistItem, width: Int, height: Int): AlbumDecodedPhoto? {
         return try {
           val result = withTimeoutOrNull(10_000) {
-            imageLoader.execute(ImageRequest.Builder(context).data(photo.originalImageUrl.ifBlank { photo.displayImageUrl }).size(width, height).allowHardware(false).build())
+            imageLoader.execute(playbackImageRequest(context, photo.originalImageUrl.ifBlank { photo.displayImageUrl }, width, height, offline))
           }
           (result as? SuccessResult)?.let {
             AlbumDecodedPhoto(photo, it.image.asPainter(context, FilterQuality.Medium), it.image.width, it.image.height, (it.image as? BitmapImage)?.bitmap)
@@ -317,7 +345,7 @@ internal fun MemoryExhibitionPlayer(
       val textRasters = if (referenceAssets != null) emptyMap() else albumTextRasters(measured, actualScale)
       if (!playbackSession.markReady(identity, readyNeighbors.map { it.item }, currentAuthorized,
           replaceReadyLayout = renderCache.current?.identity == identity)) return@LaunchedEffect
-      renderCache.poster = null
+      renderCache.still = null
       renderCache.previous = renderCache.current?.takeIf { it.identity.photoId in currentAuthorized }
       renderCache.previousElapsed = renderCache.currentElapsed
       renderCache.currentElapsed = 0
@@ -326,20 +354,20 @@ internal fun MemoryExhibitionPlayer(
         background = background, textBackground = textBackground, textRasters = textRasters, referenceAssets = referenceAssets, viewport = viewport)
       elapsed = 0
       renderCache.failedPhotos.remove(identity.photoId)
-      currentPhotoReady(snapshot.copy(durationMs = renderCache.current!!.durationMillis))
+      currentPhotoReady(snapshot.copy(durationMs = if (frequency.timed) intervalMillis else renderCache.current!!.durationMillis))
       if (BuildConfig.DEBUG) Log.d("AlbumPlayback", "ready photo=${identity.photoId} visit=${identity.nonce} theme=${selectedTheme.id} mode=$selectedMode layout=${measured.kind} pages=${measured.readingPages.size} duration=${renderCache.current!!.durationMillis} titleLines=${measured.title?.layout?.lineCount ?: 0} reference=${referenceAssets != null} referencePages=${referenceAssets?.readingPages?.size ?: 0} referenceOverflow=${listOfNotNull(referenceAssets?.title, referenceAssets?.description, referenceAssets?.closing).any { it.overflows }}")
       if (BuildConfig.DEBUG && selectedMode == AlbumPlaybackMode.Split) {
         Log.d("AlbumPlayback", "split visit=${identity.nonce} plans=${referenceAssets?.splitCompositions}")
       }
     }
-    val scene = renderCache.current?.takeIf { it.identity.albumId == item.albumId && it.identity.photoId in authorized }
-    val poster = renderCache.poster?.takeIf { it.identity.albumId == item.albumId && it.identity.photoId in authorized }
-    LaunchedEffect(identity, poster) {
-      if (poster?.identity != identity) return@LaunchedEffect
+    val scene = renderCache.current?.takeIf { !playbackMode.isStatic && it.identity.albumId == item.albumId && it.identity.photoId in authorized }
+    val poster = renderCache.still?.takeIf { it.identity.albumId == item.albumId && it.identity.photoId in authorized }
+    LaunchedEffect(identity, poster, autoplayEnabled) {
+      if (poster?.identity != identity || !autoplayEnabled) return@LaunchedEffect
       // The whole poster is one still frame. Only the autoplay clock needs to run.
       while (true) {
         val time = playbackSession.tick(identity, android.os.SystemClock.uptimeMillis(), isPaused, foreground)
-        if (time >= poster.durationMillis && !isPaused && foreground && currentAutoplay) {
+        if (time >= intervalMillis && !isPaused && foreground && currentAutoplay) {
           currentAutoNext()
           return@LaunchedEffect
         }
@@ -363,7 +391,7 @@ internal fun MemoryExhibitionPlayer(
             visibleSegment = segment
             Log.d("AlbumPlayback", "segment photo=${identity.photoId} index=$segment/${scene.readingSequence.segments.size} elapsed=$elapsed")
           }
-          if (elapsed >= entry + scene.durationMillis && !advanced && !isPaused && foreground && currentAutoplay) {
+          if (elapsed >= intervalMillis && !advanced && !isPaused && foreground && currentAutoplay) {
             advanced = true
             currentAutoNext()
           }
@@ -379,9 +407,9 @@ internal fun MemoryExhibitionPlayer(
         showLoading = true
       }
     }
-    val textVisible = ready && !controlsOpen && !snapshot.silent
+    val textVisible = ready && !controlsOpen && !snapshot.silent && playbackMode != AlbumPlaybackMode.StaticOriginal
     // A finished poster has its lettering baked in. Show the original under the controls.
-    val hidePoster = controlsOpen || (!ready && snapshot.silent)
+    val hidePoster = !playbackMode.isStatic && (controlsOpen || (!ready && snapshot.silent))
     if (poster != null && hidePoster) {
       AsyncImage(
         model = item.originalImageUrl.ifBlank { item.aiImageUrl.ifBlank { item.displayImageUrl } },
@@ -402,7 +430,11 @@ internal fun MemoryExhibitionPlayer(
       translate((size.width - 1920f * scale) / 2, (size.height - 1080f * scale) / 2) {
         scale(scale, scale, Offset.Zero) {
           if (poster != null && !hidePoster) {
-            drawImage(poster.image, topLeft = Offset.Zero)
+            if (poster.original) {
+              val bounds = albumContainedImageBounds(poster.image.width, poster.image.height, Rect(0f, 0f, 1920f, 1080f))
+              drawImage(poster.image, dstOffset = androidx.compose.ui.unit.IntOffset(bounds.left.toInt(), bounds.top.toInt()),
+                dstSize = IntSize(bounds.width.toInt().coerceAtLeast(1), bounds.height.toInt().coerceAtLeast(1)))
+            } else drawImage(poster.image, topLeft = Offset.Zero)
           } else if (scene != null) {
             val entryProgress = if (!ready || reducedMotion || scene.entryMillis == 0) 1f else (elapsed / scene.entryMillis.toFloat()).coerceIn(0f, 1f)
             renderCache.previous?.takeIf { ready && it.identity.photoId in authorized && it.identity.albumId == item.albumId }?.let {
@@ -435,9 +467,19 @@ internal fun MemoryExhibitionPlayer(
       Column(Modifier.align(Alignment.BottomCenter).padding(if (compact) 12.dp else 36.dp)
         .background(Color(0xF2151917), RoundedCornerShape(12.dp)).padding(16.dp),
         horizontalAlignment = Alignment.CenterHorizontally) {
-        BasicText(if (loadFailed) "照片暂时无法加载" else "正在准备照片", style = TextStyle(color = Color(0xFFFFF3DF), fontSize = 20.sp))
+        val posterUnavailable = loadFailed && playbackMode == AlbumPlaybackMode.StaticPoster
+        BasicText(when {
+          posterUnavailable -> "暂无可播放的静态海报"
+          loadFailed -> "照片暂时无法加载"
+          playbackMode == AlbumPlaybackMode.StaticPoster -> "正在准备静态海报"
+          else -> "正在准备照片"
+        }, style = TextStyle(color = Color(0xFFFFF3DF), fontSize = 20.sp))
         Spacer(Modifier.height(8.dp))
-        BasicText(if (loadFailed) "确定重试 · 左右切换照片 · 返回相册" else "图片与排版就绪后开始播放", style = TextStyle(color = Color(0xFFE0DDCF), fontSize = 15.sp))
+        BasicText(when {
+          posterUnavailable -> "确定重试 · 按下键切换画面模式 · 返回相册"
+          loadFailed -> "确定重试 · 左右切换照片 · 返回相册"
+          else -> "图片就绪后开始播放"
+        }, style = TextStyle(color = Color(0xFFE0DDCF), fontSize = 15.sp))
         if (loadFailed && touchEnabled) {
           Spacer(Modifier.height(10.dp))
           AlbumControlButton("重新加载", focused = true, compact = compact, modifier = Modifier.width(136.dp)) { activate(AlbumControl.Retry) }
@@ -448,6 +490,7 @@ internal fun MemoryExhibitionPlayer(
       val feedback = when {
         savingPlaybackPreferences -> "正在切换…"
         playbackPreferencesMessage.contains("失败") -> playbackPreferencesMessage
+        loadFailed && playbackMode == AlbumPlaybackMode.StaticPoster -> "暂无可播放的静态海报"
         loadFailed -> "照片加载失败，收起后按确定重试"
         !ready -> "正在准备照片"
         hasPosters && playbackMode == AlbumPlaybackMode.Auto && poster == null -> "这张照片暂无可用海报，已自动播放原图"
@@ -468,7 +511,7 @@ internal fun MemoryExhibitionPlayer(
 
 internal fun albumPhotoSlots(mode: AlbumPlaybackMode, count: Int, bounds: Rect, progress: Float): List<Rect> {
   val n = count.coerceIn(1, 3)
-  if (n == 1 || mode == AlbumPlaybackMode.SlowPan || mode == AlbumPlaybackMode.Auto) return listOf(bounds)
+  if (n == 1 || mode.isStatic || mode == AlbumPlaybackMode.SlowPan || mode == AlbumPlaybackMode.Auto) return listOf(bounds)
   if (mode == AlbumPlaybackMode.Gallery) {
     val side = bounds.width * if (n == 3) .20f else .26f
     val gap = bounds.width * .02f

@@ -43,7 +43,11 @@ internal fun albumCopy(
   return structured ?: variants.firstOrNull() ?: AlbumCopy(unstructuredText = fallbackText.takeIf { it.isNotEmpty() })
 }
 
-internal enum class AlbumPlaybackMode { Auto, SlowPan, Gallery, Split }
+internal enum class AlbumPlaybackMode {
+  Auto, SlowPan, Gallery, Split, StaticPoster, StaticOriginal;
+
+  val isStatic: Boolean get() = this == StaticPoster || this == StaticOriginal
+}
 
 internal fun albumPlaybackMode(
   requested: AlbumPlaybackMode,
@@ -51,6 +55,7 @@ internal fun albumPlaybackMode(
   readyPhotoCount: Int,
   wideEnough: Boolean = true,
 ): AlbumPlaybackMode {
+  if (requested.isStatic) return requested
   val mode = if (requested == AlbumPlaybackMode.Auto) {
     when (((visitOrdinal % 5) + 5) % 5) {
       2L -> AlbumPlaybackMode.Gallery

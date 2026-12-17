@@ -93,7 +93,7 @@ internal fun AlbumControlBar(
     .pointerInput(Unit) { detectTapGestures { } }.padding(if (compact) 10.dp else 16.dp),
     verticalArrangement = Arrangement.spacedBy(if (compact) 8.dp else 12.dp)) {
     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-      val modeTitle = if (playbackMode == AlbumPlaybackMode.Auto && AlbumControl.Poster !in controls.bar) "自动播放模式" else "播放模式"
+      val modeTitle = "画面模式"
       BasicText(if (paused) "$modeTitle · 已暂停" else modeTitle,
         style = hintStyle.copy(color = controlGold, fontWeight = FontWeight.SemiBold))
       Spacer(Modifier.width(12.dp))

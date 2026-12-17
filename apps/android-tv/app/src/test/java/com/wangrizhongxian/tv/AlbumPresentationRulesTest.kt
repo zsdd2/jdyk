@@ -9,7 +9,7 @@ class AlbumPresentationRulesTest {
   @Test
   fun referenceModesNeedThreeReadyPhotosAndPortraitKeepsItsLayoutTheme() {
     for (mode in AlbumPlaybackMode.entries) for (count in 0..2) {
-      assertEquals(AlbumPlaybackMode.SlowPan, albumPlaybackMode(mode, 2, count))
+      assertEquals(if (mode.isStatic) mode else AlbumPlaybackMode.SlowPan, albumPlaybackMode(mode, 2, count))
     }
     for (theme in albumThemes) {
       val unified = albumReferencePortraitTheme(theme)

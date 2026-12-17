@@ -11,17 +11,20 @@ internal enum class AlbumControl(val title: String, val compactTitle: String = t
   SlowPan("慢推拉", mode = AlbumPlaybackMode.SlowPan),
   Gallery("空间画廊", "画廊", AlbumPlaybackMode.Gallery),
   Split("动态分屏", "分屏", AlbumPlaybackMode.Split),
-  Poster("海报优先", "海报", AlbumPlaybackMode.Auto),
+  Poster("自动播放", "自动", AlbumPlaybackMode.Auto),
+  StaticPoster("静态海报", "静态海报", AlbumPlaybackMode.StaticPoster),
+  StaticOriginal("原图静态", "原图静态", AlbumPlaybackMode.StaticOriginal),
   Menu("菜单"), Modes("播放模式"), Settings("播放设置"), Queue("照片队列"), Exit("返回相册"), Retry("重试"),
 }
 
-internal class AlbumPlayerControls(hasPosters: Boolean) {
-  private fun barItems(hasPosters: Boolean) = listOfNotNull(
+internal class AlbumPlayerControls(@Suppress("UNUSED_PARAMETER") hasPosters: Boolean) {
+  private fun barItems() = listOf(
     AlbumControl.Previous, AlbumControl.Toggle, AlbumControl.Next,
+    AlbumControl.StaticPoster, AlbumControl.StaticOriginal,
     AlbumControl.SlowPan, AlbumControl.Gallery, AlbumControl.Split,
-    AlbumControl.Poster.takeIf { hasPosters }, AlbumControl.Menu,
+    AlbumControl.Poster, AlbumControl.Menu,
   )
-  var bar by mutableStateOf(barItems(hasPosters))
+  var bar by mutableStateOf(barItems())
     private set
   val menu = listOf(AlbumControl.Toggle, AlbumControl.Settings, AlbumControl.Queue, AlbumControl.Modes, AlbumControl.Exit)
   private var barOpen by mutableStateOf(false)
@@ -36,12 +39,9 @@ internal class AlbumPlayerControls(hasPosters: Boolean) {
   val barVisible get() = barOpen && !menuOpen
   val visible get() = barOpen || menuOpen
 
-  fun updatePosters(hasPosters: Boolean) {
-    if (hasPosters == (AlbumControl.Poster in bar)) return
-    val focused = bar[barIndex]
-    bar = barItems(hasPosters)
-    barIndex = bar.indexOf(focused).takeIf { it >= 0 } ?: bar.indexOf(AlbumControl.SlowPan)
-  }
+  // Availability changes affect rendering fallback, never the user's selected mode or focus.
+  @Suppress("UNUSED_PARAMETER")
+  fun updatePosters(hasPosters: Boolean) = Unit
 
   fun showBar(playbackMode: AlbumPlaybackMode) {
     menuOpen = false

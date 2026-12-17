@@ -64,7 +64,9 @@ class AlbumPlayerControlsTest {
     val controls = AlbumPlayerControls(hasPosters = false)
     val activated = mutableListOf<AlbumControl>()
 
-    assertFalse(AlbumControl.Poster in controls.bar)
+    assertTrue(AlbumControl.Poster in controls.bar)
+    assertTrue(AlbumControl.StaticPoster in controls.bar)
+    assertTrue(AlbumControl.StaticOriginal in controls.bar)
     controls.handleKey(KeyEvent.KEYCODE_DPAD_DOWN, released = true, failed = false) { control ->
       activated += control
       if (control == AlbumControl.Modes) controls.showBar(AlbumPlaybackMode.Gallery)
@@ -75,7 +77,7 @@ class AlbumPlayerControlsTest {
     assertEquals(AlbumControl.Gallery, controls.bar[controls.barIndex])
 
     controls.showBar(AlbumPlaybackMode.Auto)
-    assertEquals(AlbumControl.SlowPan, controls.bar[controls.barIndex])
+    assertEquals(AlbumControl.Poster, controls.bar[controls.barIndex])
   }
 
   @Test
@@ -97,7 +99,7 @@ class AlbumPlayerControlsTest {
   }
 
   @Test
-  fun lastPosterDisappearingKeepsTheBarOpenWithAValidModeInsteadOfActivatingMenu() {
+  fun lastPosterDisappearingKeepsTheBarOpenAndPreservesAutomaticMode() {
     val controls = AlbumPlayerControls(hasPosters = true)
     controls.showBar(AlbumPlaybackMode.Auto)
     val activated = mutableListOf<AlbumControl>()
@@ -106,7 +108,52 @@ class AlbumPlayerControlsTest {
     controls.handleKey(KeyEvent.KEYCODE_DPAD_CENTER, released = true, failed = false, activate = activated::add)
 
     assertTrue(controls.barVisible)
-    assertFalse(AlbumControl.Poster in controls.bar)
-    assertEquals(listOf(AlbumControl.SlowPan), activated)
+    assertTrue(AlbumControl.Poster in controls.bar)
+    assertEquals(listOf(AlbumControl.Poster), activated)
+  }
+
+  @Test
+  fun everyPictureModeRemainsAvailableAndFocusableWithoutPosters() {
+    val controls = AlbumPlayerControls(hasPosters = false)
+    assertEquals(AlbumPlaybackMode.entries.toSet(), controls.bar.mapNotNull { it.mode }.toSet())
+    AlbumPlaybackMode.entries.forEach { mode ->
+      controls.showBar(mode)
+      assertEquals(mode, controls.bar[controls.barIndex].mode)
+    }
+  }
+
+  @Test
+  fun staticPosterSelectionSurvivesPosterAvailabilityChanges() {
+    val controls = AlbumPlayerControls(hasPosters = false)
+    controls.showBar(AlbumPlaybackMode.StaticPoster)
+    controls.updatePosters(true)
+    controls.updatePosters(false)
+    val activated = mutableListOf<AlbumControl>()
+    controls.handleKey(KeyEvent.KEYCODE_DPAD_CENTER, released = true, failed = false, activate = activated::add)
+    assertEquals(listOf(AlbumControl.StaticPoster), activated)
+  }
+
+  @Test
+  fun customIntervalsAcceptEveryIntegerInSecondsOrMinutes() {
+    assertEquals(1_000L, playbackIntervalFromInput("00001", minutes = false))
+    assertEquals(17_000L, playbackIntervalFromInput("17", minutes = false))
+    assertEquals(137_000L, playbackIntervalFromInput("137", minutes = false))
+    assertEquals(1_020_000L, playbackIntervalFromInput("17", minutes = true))
+    assertEquals(86_400_000L, playbackIntervalFromInput("86400", minutes = false))
+    assertEquals(86_400_000L, playbackIntervalFromInput("1440", minutes = true))
+    listOf("", "0", "-1", "1.5", "999999999999999999999999999").forEach {
+      assertEquals(null, playbackIntervalFromInput(it, minutes = false))
+    }
+    assertEquals(null, playbackIntervalFromInput("86401", minutes = false))
+    assertEquals(null, playbackIntervalFromInput("1441", minutes = true))
+  }
+
+  @Test
+  fun remoteIntervalArrowsUseTheSelectedUnitAndRespectBounds() {
+    assertEquals(1_000L, adjustedPlaybackInterval(1_000L, -1, minutes = false))
+    assertEquals(18_000L, adjustedPlaybackInterval(17_000L, 1, minutes = false))
+    assertEquals(1_080_000L, adjustedPlaybackInterval(1_020_000L, 1, minutes = true))
+    assertEquals(60_000L, adjustedPlaybackInterval(60_000L, -1, minutes = true))
+    assertEquals(86_400_000L, adjustedPlaybackInterval(86_400_000L, 1, minutes = false))
   }
 }
