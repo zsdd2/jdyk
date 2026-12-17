@@ -13,15 +13,15 @@ test('parses Android version metadata', () => {
   });
 });
 
-test('Android TV release metadata is version 2.0.9', async () => {
+test('Android TV release metadata is version 2.0.10', async () => {
   const buildGradle = await readFile(
     resolve('apps/android-tv/app/build.gradle'),
     'utf8',
   );
 
   assert.deepEqual(parseAndroidVersion(buildGradle), {
-    versionCode: 21,
-    versionName: '2.0.9',
+    versionCode: 22,
+    versionName: '2.0.10',
   });
 });
 

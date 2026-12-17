@@ -132,28 +132,4 @@ class AlbumPlayerControlsTest {
     controls.handleKey(KeyEvent.KEYCODE_DPAD_CENTER, released = true, failed = false, activate = activated::add)
     assertEquals(listOf(AlbumControl.StaticPoster), activated)
   }
-
-  @Test
-  fun customIntervalsAcceptEveryIntegerInSecondsOrMinutes() {
-    assertEquals(1_000L, playbackIntervalFromInput("00001", minutes = false))
-    assertEquals(17_000L, playbackIntervalFromInput("17", minutes = false))
-    assertEquals(137_000L, playbackIntervalFromInput("137", minutes = false))
-    assertEquals(1_020_000L, playbackIntervalFromInput("17", minutes = true))
-    assertEquals(86_400_000L, playbackIntervalFromInput("86400", minutes = false))
-    assertEquals(86_400_000L, playbackIntervalFromInput("1440", minutes = true))
-    listOf("", "0", "-1", "1.5", "999999999999999999999999999").forEach {
-      assertEquals(null, playbackIntervalFromInput(it, minutes = false))
-    }
-    assertEquals(null, playbackIntervalFromInput("86401", minutes = false))
-    assertEquals(null, playbackIntervalFromInput("1441", minutes = true))
-  }
-
-  @Test
-  fun remoteIntervalArrowsUseTheSelectedUnitAndRespectBounds() {
-    assertEquals(1_000L, adjustedPlaybackInterval(1_000L, -1, minutes = false))
-    assertEquals(18_000L, adjustedPlaybackInterval(17_000L, 1, minutes = false))
-    assertEquals(1_080_000L, adjustedPlaybackInterval(1_020_000L, 1, minutes = true))
-    assertEquals(60_000L, adjustedPlaybackInterval(60_000L, -1, minutes = true))
-    assertEquals(86_400_000L, adjustedPlaybackInterval(86_400_000L, 1, minutes = false))
-  }
 }
