@@ -1,15 +1,300 @@
 package com.wangrizhongxian.tv
 
 import androidx.compose.ui.input.key.KeyEventType
+import androidx.datastore.preferences.core.booleanPreferencesKey
+import androidx.datastore.preferences.core.emptyPreferences
+import androidx.datastore.preferences.core.intPreferencesKey
+import androidx.datastore.preferences.core.longPreferencesKey
+import androidx.datastore.preferences.core.mutablePreferencesOf
+import androidx.datastore.preferences.core.stringPreferencesKey
+import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import kotlinx.coroutines.runBlocking
 import okhttp3.OkHttpClient
 
 class AlbumParsingTest {
+  private fun posterItemJson(style: String, title: String, line: String): JSONObject =
+    JSONObject().put("photoId", "p-1").put("imageUrl", "/api/photos/p-1/file")
+      .put("posterImageUrl", "/api/photos/p-1/poster/${"a".repeat(64)}.jpg?signature=xyz")
+      .put("posterCopy", JSONObject().put("style", style).put("title", title).put("line", line))
+      .put("ai", JSONObject().put("locked", false).put("comment", listOf(title, line).filter { it.isNotEmpty() }.joinToString("\n")))
+      .put("caption", JSONObject().put("title", "").put("text", ""))
+      .put("topMeta", JSONObject().put("time", "旧时间").put("location", "旧地点").put("weather", "旧天气"))
+      .put("dateLabel", "二〇二〇年春").put("capturePlace", "海边")
+
+  @Test
+  fun curatedCopyKeepsTitleThenLineAcrossOriginalPhotoAndGalleryFallbacks() {
+    val line = "鞋尖还留着海边的沙。"
+    for (style in listOf("vertical", "handwriting", "serif", "playful")) {
+      val json = posterItemJson(style, "潮声", line)
+      val poster = parsePlaylistItem("", json)
+      assertTrue(poster.posterImageUrl.isNotEmpty())
+      assertEquals("潮声\n$line", poster.posterText)
+      json.remove("posterImageUrl")
+      val item = parsePlaylistItem("", json)
+      assertEquals("二〇二〇年春", item.playbackDate)
+      assertEquals("海边", item.playbackPlace)
+      val copy = albumReferencePreviewCopy(item.playbackCopy())
+      assertEquals("潮声", copy.title)
+      assertEquals("潮声\n\n$line", copy.readingText)
+      assertEquals(line, albumReadingSequence(copy).segments.single().text)
+    }
+  }
+
+  @Test
+  fun untitledStyledLineSurvivesPosterAndOriginalPhotoPlayback() {
+    val line = "刚把鞋里的沙倒掉，又跑回了海边。"
+    for (style in listOf("handwriting", "vertical", "serif")) {
+      val json = posterItemJson(style, "", line)
+      val poster = parsePlaylistItem("", json)
+      assertTrue(poster.posterImageUrl.isNotEmpty())
+      assertEquals(style, poster.posterCopy?.style)
+      assertEquals(line, poster.posterText)
+      json.remove("posterImageUrl")
+      val original = parsePlaylistItem("", json)
+      assertFalse(original.silent)
+      assertEquals("", original.captionTitle)
+      val copy = albumReferencePreviewCopy(original.playbackCopy())
+      assertEquals("", copy.title)
+      assertEquals(line, copy.readingText)
+      assertEquals(line, albumReadingSequence(copy).segments.single().text)
+    }
+  }
+
+  @Test
+  fun untitledPostersStillRequireValidStyleAndMatchingUnlockedComment() {
+    val line = "鞋尖还留着海边的沙。"
+    val locked = posterItemJson("vertical", "", line)
+    locked.getJSONObject("ai").put("locked", true)
+    val edited = posterItemJson("handwriting", "", line)
+    edited.getJSONObject("ai").put("comment", "我自己写的旁白。")
+    for (json in listOf(locked, edited, posterItemJson("playful", "", line),
+        posterItemJson("serif", "", " "), posterItemJson("vertical", " ", line))) {
+      val item = parsePlaylistItem("", json)
+      assertNull(item.posterCopy)
+      assertEquals("", item.posterImageUrl)
+    }
+    assertEquals("我自己写的旁白。", parsePlaylistItem("", edited).playbackCopy().readingText)
+  }
+
+  @Test
+  fun plainAndSilentNeverInventATitleOrReviveLegacyNarration() {
+    val line = "鞋尖还留着海边的沙。"
+    val plain = parsePlaylistItem("", posterItemJson("plain", "", line))
+    assertEquals("", plain.captionTitle)
+    assertEquals(line, plain.playbackCopy().readingText)
+    assertFalse(plain.silent)
+    val json = posterItemJson("silent", "", "").put("narrationVariants", JSONArray("""[
+      {"sceneDescription":"旧画面","handwrittenThought":"旧标题","lyricalClosure":"旧尾句"}
+    ]"""))
+    val silent = parsePlaylistItem("", json)
+    assertTrue(silent.silent)
+    assertTrue(silent.posterImageUrl.isNotBlank())
+    assertEquals("", silent.captionTitle)
+    assertEquals("", silent.playbackCopy().readingText)
+    assertEquals("", silent.playbackDate)
+    assertEquals("", silent.playbackPlace)
+    json.put("posterText", "过期的有字海报")
+    assertEquals("", parsePlaylistItem("", json).posterImageUrl)
+  }
+
+  @Test
+  fun staleOrLockedPosterCannotDisplaceSavedComment() {
+    val json = posterItemJson("serif", "潮声", "鞋尖还留着海边的沙。")
+    val ai = json.getJSONObject("ai")
+    ai.put("locked", true)
+    val locked = parsePlaylistItem("", json)
+    assertNull(locked.posterCopy)
+    assertEquals("", locked.posterImageUrl)
+    assertEquals(locked.aiComment, locked.playbackCopy().readingText)
+    ai.put("locked", false).put("comment", "我手动保留的文字")
+    val edited = parsePlaylistItem("", json)
+    assertNull(edited.posterCopy)
+    assertEquals("", edited.posterImageUrl)
+    assertEquals("我手动保留的文字", edited.playbackCopy().readingText)
+  }
+
+  @Test
+  fun signedPosterBelongsToThisPhotoAndKeepsTheOriginalForFallback() {
+    val path = "/api/photos/p-1/poster/${"a".repeat(64)}.jpg?expires=123&signature=xyz"
+    val json = JSONObject().put("photoId", "p-1").put("imageUrl", "/api/photos/p-1/file")
+      .put("posterText", "泡泡一碰，就碎了").put("posterImageUrl", path)
+    fun item() = parsePlaylistItem("https://example.test/api", json)
+    assertEquals("https://example.test$path", item().posterImageUrl)
+    assertEquals("泡泡一碰，就碎了", item().posterText)
+    assertEquals("", item().aiImageUrl)
+    val original = item()
+    assertFalse(original.posterChanged(original.copy(posterImageUrl = original.posterImageUrl.replace("123", "456"))))
+    assertTrue(original.posterChanged(original.copy(posterImageUrl = original.posterImageUrl.replace("a".repeat(64), "b".repeat(64)))))
+    assertTrue(original.posterChanged(original.copy(posterText = "新旁白")))
+    val noPoster = original.copy(posterImageUrl = "", posterText = "")
+    assertTrue(original.posterChanged(noPoster))
+    assertTrue(noPoster.posterChanged(original))
+    for (bad in listOf(JSONObject.NULL, "", "https://other.test$path", path.replace("p-1", "p-2"), path.replace("poster/", "poster/../"))) {
+      json.put("posterImageUrl", bad)
+      assertTrue(item().posterImageUrl.isEmpty())
+      assertTrue(item().posterText.isEmpty())
+      assertEquals("https://example.test/api/photos/p-1/file", item().originalImageUrl)
+    }
+  }
+
+  @Test
+  fun originalPhotoUsesTheExistingSignedAssetInsteadOfTheOldPrecompositedTvFrame() {
+    val item = parsePlaylistItem("https://example.test/api", JSONObject()
+      .put("imageUrl", "/api/photos/p/file?variant=original&signature=test")
+      .put("displayImageUrl", "/api/photos/p/file?variant=display"))
+    assertTrue(item.originalImageUrl.contains("variant=original&signature=test"))
+    assertTrue(item.displayImageUrl.contains("variant=display"))
+    val legacy = parsePlaylistItem("", JSONObject().put("displayImageUrl", "https://example.test/old.jpg"))
+    assertEquals(legacy.displayImageUrl, legacy.originalImageUrl)
+  }
+
+  @Test
+  fun mixedSourcePhotosKeepTheAuthorizedPlaybackAlbumIdentityAndOrder() {
+    val sources = listOf("source-a", "source-b", "source-a").mapIndexed { index, source ->
+      parsePlaylistItem("", JSONObject().put("photoId", "photo-$index").put("albumId", source))
+    }
+    val album = TvAlbum("play-collection", "", "", sources, 3, 0, "家人的回忆", "")
+    val projected = album.playbackItems()
+    assertEquals(listOf("photo-0", "photo-1", "photo-2"), projected.map { it.photoId })
+    assertTrue(projected.all { it.albumId == album.albumId && it.albumName == album.title })
+    assertEquals("source-b", sources[1].albumId)
+    val session = AlbumPlaybackSession()
+    val ids = projected.map { it.photoId }.toSet()
+    session.select(projected[0], 1, ids)
+    session.markReady(session.currentIdentity!!, projected.drop(1), ids)
+    assertEquals(2, session.neighbors.size)
+    assertTrue(session.retainAuthorized(album.albumId, ids - "photo-1"))
+    assertEquals(listOf("photo-2"), session.neighbors.map { it.photoId })
+  }
+
+  @Test
+  fun playbackPreferencesDefaultToAutomaticFourteenSecondPlayback() {
+    assertEquals(TvPlaybackPreferences(), readPlaybackPreferences(emptyPreferences()))
+  }
+
+  @Test
+  fun playbackPreferencesRoundTripWithoutReplacingLoginSettings() {
+    AlbumPlaybackMode.entries.forEach { mode ->
+      (0..9).forEach { theme ->
+        val preferences = mutablePreferencesOf(stringPreferencesKey("server_url") to "unchanged-server")
+        val selected = TvPlaybackPreferences(mode, theme, reducedMotion = true, intervalMillis = 90_000)
+        writePlaybackPreferences(preferences, selected)
+        assertEquals(selected, readPlaybackPreferences(preferences))
+        assertEquals("unchanged-server", preferences[stringPreferencesKey("server_url")])
+      }
+    }
+  }
+
+  @Test
+  fun playbackPreferencesRejectUnknownModesAndThemesAndUpgradeOldIntervals() {
+    val preferences = mutablePreferencesOf(
+      stringPreferencesKey("playback_mode") to "future-mode",
+      intPreferencesKey("playback_theme") to 10,
+      booleanPreferencesKey("reduced_motion") to true,
+      longPreferencesKey("playback_interval_ms") to 12_000L,
+    )
+    assertEquals(TvPlaybackPreferences(reducedMotion = true), readPlaybackPreferences(preferences))
+    writePlaybackPreferences(preferences, TvPlaybackPreferences(themeId = -1, intervalMillis = -1))
+    assertEquals(TvPlaybackPreferences(), readPlaybackPreferences(preferences))
+  }
+
+  @Test
+  fun savingPlaybackChangesStartsANewVisitForTheCurrentPhoto() {
+    val current = TvPlaybackPreferences()
+    val changes = listOf(
+      current.copy(mode = AlbumPlaybackMode.SlowPan),
+      current.copy(mode = AlbumPlaybackMode.Gallery),
+      current.copy(mode = AlbumPlaybackMode.Split),
+      current.copy(themeId = 9),
+      current.copy(reducedMotion = true),
+      current.copy(intervalMillis = 30_000),
+    )
+    changes.forEach { selected ->
+      val item = testPlaylistItem("album", "Album", "one")
+      val authorized = setOf(item.photoId)
+      val session = AlbumPlaybackSession()
+      session.select(item, 8, authorized)
+      val cachedIdentity = session.currentIdentity!!
+      session.markReady(cachedIdentity, emptyList(), authorized)
+      session.tick(cachedIdentity, 1000, false, true)
+      session.tick(cachedIdentity, 2500, false, true)
+      session.suspendClock()
+
+      val stored = mutablePreferencesOf()
+      writePlaybackPreferences(stored, selected)
+      val saved = readPlaybackPreferences(stored)
+      val nextVisit = playbackVisitAfterSavingPreferences(8, current, saved)
+      assertEquals(item, session.select(item, nextVisit, authorized))
+      assertNotEquals(cachedIdentity, session.currentIdentity)
+      assertFalse(session.ready)
+      assertEquals(0L, session.elapsedMillis)
+      assertFalse(session.markReady(cachedIdentity, emptyList(), authorized))
+    }
+  }
+
+  @Test
+  fun savingUnchangedPlaybackPreferencesKeepsTheCurrentVisit() {
+    val current = TvPlaybackPreferences(AlbumPlaybackMode.Gallery, themeId = 4)
+    val stored = mutablePreferencesOf()
+    writePlaybackPreferences(stored, current)
+    assertEquals(8L, playbackVisitAfterSavingPreferences(8, current, readPlaybackPreferences(stored)))
+  }
+
+  @Test
+  fun compositionHintsKeepValidPhotoCoordinatesWithoutClamping() {
+    val hint = parseCompositionHint(JSONObject("""{
+      "textRegions":[{"x":0.05,"y":0.7,"w":0.7,"h":0.25}],
+      "protectedRegions":[{"x":0.7,"y":0.05,"w":0.25,"h":0.6}]
+    }"""))!!
+    assertEquals(TvSafeArea(.05f, .7f, .7f, .25f), hint.textRegions.single())
+    assertEquals(TvSafeArea(.7f, .05f, .25f, .6f), hint.protectedRegions.single())
+  }
+
+  @Test
+  fun compositionHintsRejectInvalidOrMissingRegions() {
+    listOf(
+      """{"x":-0.1,"y":0,"w":0.5,"h":0.5}""",
+      """{"x":0.9,"y":0,"w":0.2,"h":0.5}""",
+      """{"x":0,"y":0.9,"w":0.2,"h":0.5}""",
+      """{"x":0,"y":0,"w":0,"h":0.5}""",
+      """{"x":"NaN","y":0,"w":0.5,"h":0.5}""",
+      """{"x":0,"y":0,"h":0.5}""",
+    ).forEach { region ->
+      assertNull(parseCompositionHint(JSONObject().put("textRegions", JSONArray().put(JSONObject(region)))))
+    }
+    assertNull(parseCompositionHint(null))
+    assertNull(parseCompositionHint(JSONObject()))
+  }
+
+  @Test
+  fun compositionHintsHaveBoundedRegionCountsAndReachPlaylistProjection() {
+    val regions = JSONArray()
+    repeat(12) { regions.put(JSONObject("""{"x":0,"y":0,"w":0.2,"h":0.2}""")) }
+    val raw = JSONObject().put("textRegions", regions).put("protectedRegions", regions)
+    val item = parsePlaylistItem("https://example.test/api", JSONObject()
+      .put("photoId", "with-hints")
+      .put("display", JSONObject().put("compositionHint", raw)))
+    assertEquals(3, item.compositionHint?.textRegions?.size)
+    assertEquals(8, item.compositionHint?.protectedRegions?.size)
+    assertNull(parsePlaylistItem("https://example.test/api", JSONObject().put("photoId", "legacy")).compositionHint)
+  }
+
+  @Test
+  fun playlistRefreshKeepsPhotoIdentityAcrossReordering() {
+    val one = testPlaylistItem("album", "Album", "one")
+    val two = testPlaylistItem("album", "Album", "two")
+    assertEquals(1, refreshedPhotoIndex(listOf(two, one), "one"))
+    assertEquals(0, refreshedPhotoIndex(listOf(two), "one"))
+    assertEquals(0, refreshedPhotoIndex(emptyList(), "one"))
+  }
+
   @Test
   fun parseAlbumListKeepsBackendAlbumIdentity() {
     val json = JSONObject(
@@ -232,7 +517,9 @@ class AlbumParsingTest {
 
   @Test
   fun defaultServerUrlUsesBuildConfigFallback() {
-    assertEquals(BuildConfig.WRJDYK_TV_DEFAULT_SERVER_URL, defaultServerUrl())
+    // Read the built field independently of any constant inlined into the test.
+    val configured = BuildConfig::class.java.getField("WRJDYK_TV_DEFAULT_SERVER_URL").get(null) as String
+    assertEquals(configured.ifBlank { "http://192.168.10.166:3999" }, defaultServerUrl())
   }
 
   @Test
@@ -338,6 +625,9 @@ class AlbumParsingTest {
     )
 
     assertEquals(1, firstPlayableAlbumIndex(albums))
+    val summaries = albums.map { it.copy(items = emptyList()) }
+    assertEquals(1, firstPlayableAlbumIndex(summaries))
+    assertEquals(-1, firstPlayableAlbumIndex(summaries.take(1)))
   }
 
   @Test
@@ -381,10 +671,10 @@ class AlbumParsingTest {
     val emptyAlbumsCopy = emptyStateCopy(TvEmptyStateKind.Albums)
     val emptyPlaylistCopy = emptyStateCopy(TvEmptyStateKind.Playlist)
 
-    assertEquals("暂无图包", emptyAlbumsCopy.title)
-    assertEquals("还没有创建任何可播放的图包", emptyAlbumsCopy.description)
+    assertEquals("暂无可用相册", emptyAlbumsCopy.title)
+    assertTrue(emptyAlbumsCopy.description.contains("设备中心"))
     assertEquals("播放列表为空", emptyPlaylistCopy.title)
-    assertEquals("当前图包还没有可播放的照片", emptyPlaylistCopy.description)
+    assertTrue(emptyPlaylistCopy.description.contains("播放条件"))
   }
 
   @Test

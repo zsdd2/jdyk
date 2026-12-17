@@ -1,1154 +1,618 @@
 package com.wangrizhongxian.tv
 
-import android.view.KeyEvent as AndroidKeyEvent
-import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.animation.core.Animatable
-import androidx.compose.animation.core.RepeatMode
-import androidx.compose.animation.core.animateFloat
-import androidx.compose.animation.core.infiniteRepeatable
-import androidx.compose.animation.core.rememberInfiniteTransition
-import androidx.compose.animation.core.tween
-import androidx.compose.animation.fadeIn
-import androidx.compose.animation.fadeOut
+import android.util.Log
+import android.graphics.Bitmap
+import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.focusable
-import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.BoxWithConstraints
-import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicText
-import androidx.compose.runtime.Composable
-import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableIntStateOf
-import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.remember
-import androidx.compose.runtime.setValue
+import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.blur
-import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusProperties
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.graphics.Brush
-import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.Shadow
-import androidx.compose.ui.graphics.graphicsLayer
-import androidx.compose.ui.input.key.Key
-import androidx.compose.ui.input.key.KeyEventType
-import androidx.compose.ui.input.key.key
-import androidx.compose.ui.input.key.onPreviewKeyEvent
-import androidx.compose.ui.input.key.type
+import androidx.compose.ui.geometry.Rect
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.*
+import androidx.compose.ui.graphics.drawscope.*
+import androidx.compose.ui.graphics.painter.Painter
+import androidx.compose.ui.input.key.*
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.positionInRoot
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
-import androidx.compose.ui.text.AnnotatedString
-import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.platform.LocalFontFamilyResolver
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.TextStyle
-import androidx.compose.ui.text.buildAnnotatedString
-import androidx.compose.ui.text.font.Font
-import androidx.compose.ui.text.font.FontFamily
-import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.style.TextAlign
-import androidx.compose.ui.text.style.TextOverflow
-import androidx.compose.ui.text.withStyle
+import androidx.compose.ui.text.TextMeasurer
+import androidx.compose.ui.text.drawText
+import androidx.compose.ui.unit.Density
+import androidx.compose.ui.unit.LayoutDirection
+import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import coil3.ImageLoader
+import coil3.BitmapImage
 import coil3.compose.AsyncImage
+import coil3.compose.asPainter
 import coil3.request.ImageRequest
+import coil3.request.allowHardware
+import coil3.request.SuccessResult
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.async
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
+import kotlin.math.PI
+import kotlin.math.cos
+import kotlin.math.min
+
+internal data class AlbumDecodedPhoto(val item: TvPlaylistItem, val painter: Painter, val width: Int, val height: Int, val bitmap: Bitmap?)
+internal data class AlbumPosterFrame(
+  val identity: AlbumSceneIdentity,
+  val image: ImageBitmap,
+  val durationMillis: Long,
+)
+
+internal data class AlbumRenderedScene(
+  val identity: AlbumSceneIdentity,
+  val photos: List<AlbumDecodedPhoto>,
+  val layout: AlbumMeasuredLayout,
+  val theme: AlbumTheme,
+  val mode: AlbumPlaybackMode,
+  val reducedMotion: Boolean,
+  val entryMillis: Int = if (reducedMotion) 0 else 900,
+  val photoIndex: Int = 0,
+  val photoCount: Int = 1,
+  val background: ImageBitmap? = null,
+  val textBackground: ImageBitmap? = null,
+  val textRasters: Map<AlbumMeasuredText, AlbumTextRaster> = emptyMap(),
+  val referenceAssets: AlbumReferenceAssets? = null,
+  val viewport: IntSize = IntSize.Zero,
+) {
+  val readingSequence: AlbumReadingSequence get() = referenceAssets?.sequence ?: layout.sequence
+  val durationMillis: Long get() = referenceAssets?.durationMillis ?: layout.sequence.totalMillis
+}
+
+// Owned by the host: visiting settings/queue retains decoded images and the measured scene.
+internal class AlbumRenderCache {
+  val splitSeed: Int = kotlin.random.Random.nextInt()
+  var poster: AlbumPosterFrame? by mutableStateOf(null)
+  var current: AlbumRenderedScene? by mutableStateOf(null)
+  var previous: AlbumRenderedScene? by mutableStateOf(null)
+  var previousElapsed: Long = 0
+  var currentElapsed: Long = 0
+  var paused: Boolean = false
+  val failedPhotos = mutableSetOf<String>()
+  fun clear() {
+    poster = null
+    current = null
+    previous = null
+    failedPhotos.clear()
+    currentElapsed = 0
+    previousElapsed = 0
+    paused = false
+  }
+}
 
 @Composable
-fun MemoryExhibitionPlayer(
+internal fun MemoryExhibitionPlayer(
+  autoplayEnabled: Boolean,
   currentIndex: Int,
   imageLoader: ImageLoader,
   item: TvPlaylistItem,
   itemCount: Int,
-  nextItem: TvPlaylistItem?,
+  items: List<TvPlaylistItem>,
   playbackSessionSeed: Int,
+  playbackSession: AlbumPlaybackSession,
+  renderCache: AlbumRenderCache,
+  visitNonce: Long,
+  playbackMode: AlbumPlaybackMode,
+  themeId: Int,
+  reducedMotion: Boolean,
+  intervalMillis: Long,
+  foregroundVisible: Boolean,
   onAutoNext: () -> Unit,
   onBack: () -> Unit,
   onNext: () -> Unit,
   onOpenQueue: () -> Unit,
   onOpenSettings: () -> Unit,
   onPrevious: () -> Unit,
+  onPhotoReady: (TvPlaylistItem) -> Unit,
+  onSelectPlaybackMode: (AlbumPlaybackMode) -> Unit,
+  savingPlaybackPreferences: Boolean,
+  playbackPreferencesMessage: String,
   playbackStatusText: String,
   touchEnabled: Boolean,
-  thumbnailStrip: @Composable () -> Unit,
 ) {
   val context = LocalContext.current
   val focusRequester = remember { FocusRequester() }
-  var imageLoadState by remember(item.displayImageUrl) {
-    mutableStateOf(ExhibitionImageLoadState.Loading)
-  }
-  var loadedImageWidth by remember(item.displayImageUrl) { mutableIntStateOf(0) }
-  var loadedImageHeight by remember(item.displayImageUrl) { mutableIntStateOf(0) }
-  var showPlaybackChrome by remember { mutableStateOf(true) }
-  var showPlaybackMenu by remember { mutableStateOf(false) }
-  var playbackMenuIndex by remember { mutableIntStateOf(0) }
-  var chromeVisibilityTick by remember { mutableIntStateOf(0) }
-  var foregroundVisible by remember(item.photoId) { mutableStateOf(false) }
-  val menuItems = listOf("播放设置", "幻灯片播放", "循环播放", "照片信息", "返回相册")
-  val motionProgress = remember(item.photoId) { Animatable(0f) }
-  val textProgress = remember(item.photoId) { Animatable(0f) }
-  val textBreath by rememberInfiniteTransition(label = "caption-breath")
-    .animateFloat(
-      initialValue = 0.92f,
-      targetValue = 1f,
-      animationSpec = infiniteRepeatable(
-        animation = tween(durationMillis = 2_800),
-        repeatMode = RepeatMode.Reverse,
-      ),
-      label = "caption-alpha",
-    )
-  val narrationVariant = item.selectedNarrationVariant()
-  val isPortrait = item.resolveIsPortrait(loadedImageWidth, loadedImageHeight)
-  val portraitVariant = if (isPortrait) {
-    portraitLayoutVariantFor(item.photoId, playbackSessionSeed)
-  } else {
-    null
-  }
+  val playerInteraction = remember { MutableInteractionSource() }
+  val identity = AlbumSceneIdentity(item.albumId, item.photoId, visitNonce)
+  val authorized = items.filter { it.albumId == item.albumId }.map { it.photoId }.toSet()
+  val snapshot = playbackSession.select(item, visitNonce, authorized) ?: return
+  val hasPosters = items.any { it.albumId == item.albumId && it.posterImageUrl.isNotBlank() }
+  val controls = remember { AlbumPlayerControls(hasPosters) }
+  LaunchedEffect(hasPosters) { controls.updatePosters(hasPosters) }
+  val currentItem by rememberUpdatedState(item)
+  val currentItems by rememberUpdatedState(items)
+  val currentAuthorized by rememberUpdatedState(authorized)
+  val currentAutoNext by rememberUpdatedState(onAutoNext)
+  val currentPhotoReady by rememberUpdatedState(onPhotoReady)
+  val currentAutoplay by rememberUpdatedState(autoplayEnabled)
+  val foreground by rememberUpdatedState(foregroundVisible)
+  var elapsed by remember(identity) { mutableLongStateOf(playbackSession.elapsedMillis) }
+  var retry by remember(identity) { mutableIntStateOf(0) }
+  var loadFailed by remember(identity) { mutableStateOf(false) }
+  var paused by remember { mutableStateOf(renderCache.paused) }
+  val chromeOpen = controls.barVisible
+  val controlsOpen = controls.visible
+  var controlsTop by remember { mutableFloatStateOf(Float.NaN) }
+  val isPaused by rememberUpdatedState(paused || controlsOpen)
+  val fontResolver = LocalFontFamilyResolver.current
+  val measurer = remember(fontResolver) { TextMeasurer(fontResolver, Density(1f, 1f), LayoutDirection.Ltr, cacheSize = 64) }
 
-  LaunchedEffect(item.photoId, item.durationMs) {
-    motionProgress.snapTo(0f)
-    textProgress.snapTo(0f)
-    textProgress.animateTo(1f, animationSpec = tween(durationMillis = 1_350))
+  BackHandler(enabled = controlsOpen) { controls.dismiss() }
+  DisposableEffect(playbackSession) { onDispose { playbackSession.suspendClock() } }
+  LaunchedEffect(identity, controlsOpen, chromeOpen, foregroundVisible) {
+    if (foregroundVisible) focusRequester.requestFocus()
   }
-  LaunchedEffect(item.photoId) {
-    foregroundVisible = false
-    delay(foregroundRevealDelayMillis())
-    foregroundVisible = true
+  LaunchedEffect(controlsOpen, paused, foregroundVisible) {
+    renderCache.paused = paused
+    if (controlsOpen || paused || !foregroundVisible) playbackSession.suspendClock()
   }
-  LaunchedEffect(item.photoId, item.durationMs) {
-    motionProgress.animateTo(
-      targetValue = 1f,
-      animationSpec = tween(durationMillis = item.durationMs.coerceAtLeast(8_000L).toInt()),
-    )
-  }
-  LaunchedEffect(nextItem?.displayImageUrl) {
-    val nextUrl = nextItem?.displayImageUrl.orEmpty()
-    if (nextUrl.isNotBlank()) {
-      imageLoader.enqueue(ImageRequest.Builder(context).data(nextUrl).build())
+  LaunchedEffect(controls.interaction, chromeOpen, savingPlaybackPreferences, foregroundVisible) {
+    if (chromeOpen && !savingPlaybackPreferences && foregroundVisible) {
+      delay(8_000)
+      controls.dismiss()
     }
   }
-  LaunchedEffect(currentIndex, item.photoId, item.durationMs, itemCount) {
-    if (itemCount > 1) {
-      delay(item.durationMs.coerceAtLeast(4_000L))
-      onAutoNext()
+  fun activate(control: AlbumControl) {
+    controls.select(control)
+    if (control.mode != null) {
+      if (!savingPlaybackPreferences && control.mode != playbackMode) onSelectPlaybackMode(control.mode)
+      return
+    }
+    playbackSession.suspendClock()
+    if (control != AlbumControl.Menu && control != AlbumControl.Modes) controls.close()
+    when (control) {
+      AlbumControl.Toggle -> {
+        paused = !paused
+        renderCache.paused = paused
+      }
+      AlbumControl.Previous -> onPrevious()
+      AlbumControl.Next -> onNext()
+      AlbumControl.Menu -> controls.showMenu()
+      AlbumControl.Modes -> controls.showBar(playbackMode)
+      AlbumControl.Settings -> onOpenSettings()
+      AlbumControl.Queue -> onOpenQueue()
+      AlbumControl.Exit -> onBack()
+      AlbumControl.Retry -> {
+        renderCache.failedPhotos.remove(item.photoId)
+        loadFailed = false
+        retry++
+      }
+      else -> Unit
     }
   }
-  LaunchedEffect(chromeVisibilityTick) {
-    delay(3_000L)
-    showPlaybackChrome = false
-  }
-  fun revealPlaybackChrome() {
-    showPlaybackChrome = true
-    chromeVisibilityTick += 1
-  }
 
-  Box(
-    modifier = Modifier
-      .fillMaxSize()
-      .background(Color.Black)
+  BoxWithConstraints(
+    Modifier.fillMaxSize().background(Color.Black)
       .focusRequester(focusRequester)
-      .clickable(enabled = touchEnabled, onClick = { revealPlaybackChrome() })
       .onPreviewKeyEvent { event ->
-        if (event.type != KeyEventType.KeyUp) return@onPreviewKeyEvent false
-        if (showPlaybackMenu) {
-          when (event.key) {
-            Key.DirectionUp -> {
-              playbackMenuIndex = (playbackMenuIndex - 1).coerceAtLeast(0)
-              true
-            }
-            Key.DirectionDown -> {
-              playbackMenuIndex = (playbackMenuIndex + 1).coerceAtMost(menuItems.lastIndex)
-              true
-            }
-            Key.DirectionCenter, Key.Enter -> {
-              when (playbackMenuIndex) {
-                0 -> onOpenSettings()
-                1 -> showPlaybackMenu = false
-                2 -> showPlaybackMenu = false
-                3 -> {
-                  showPlaybackMenu = false
-                  onOpenQueue()
-                }
-                4 -> onBack()
-              }
-              true
-            }
-            Key.Back -> {
-              showPlaybackMenu = false
-              true
-            }
-            else -> false
-          }
-        } else if (event.key == Key(AndroidKeyEvent.KEYCODE_MENU)) {
-          showPlaybackMenu = true
-          revealPlaybackChrome()
-          true
-        } else {
-        when (event.key) {
-          Key.DirectionRight -> {
-            onNext()
-            true
-          }
-          Key.DirectionLeft -> {
-            onPrevious()
-            true
-          }
-          Key.DirectionCenter, Key.Enter, Key.DirectionDown -> {
-            revealPlaybackChrome()
-            true
-          }
-          Key.DirectionUp -> {
-            onOpenQueue()
-            true
-          }
-          Key.Back -> {
-            onBack()
-            true
-          }
-          else -> false
-        }
-        }
-      }
-      .focusable(),
+        controls.handleKey(event.nativeKeyEvent.keyCode, event.type == KeyEventType.KeyUp, loadFailed, ::activate)
+      }.focusable(),
   ) {
-    ImageStage(
-      imageLoader = imageLoader,
-      item = item,
-      foregroundVisible = foregroundVisible,
-      motionProgress = motionProgress.value,
-      portraitVariant = portraitVariant,
-      onLoading = { imageLoadState = ExhibitionImageLoadState.Loading },
-      onReady = { width, height ->
-        loadedImageWidth = width
-        loadedImageHeight = height
-        imageLoadState = ExhibitionImageLoadState.Ready
-      },
-      onError = { imageLoadState = ExhibitionImageLoadState.Error },
-    )
-    OverlayStage()
-    CaptionStage(
-      item = item,
-      narrationVariant = narrationVariant,
-      portraitVariant = portraitVariant,
-      textAlpha = textProgress.value * textBreath,
-      textOffset = 18f * (1f - textProgress.value),
-    )
-
-    AnimatedVisibility(
-      visible = showPlaybackMenu,
-      enter = fadeIn(animationSpec = tween(durationMillis = 180)),
-      exit = fadeOut(animationSpec = tween(durationMillis = 220)),
-      modifier = Modifier.align(Alignment.CenterStart),
-    ) {
-      PlaybackMenuOverlay(
-        albumTitle = item.albumName,
-        currentIndex = currentIndex,
-        itemCount = itemCount,
-        menuItems = menuItems,
-        selectedIndex = playbackMenuIndex,
-      )
-    }
-
-    BasicText(
-      modifier = Modifier
-        .align(Alignment.TopEnd)
-        .padding(horizontal = 42.dp, vertical = 30.dp),
-      text = "${currentIndex + 1} / $itemCount",
-      style = TextStyle(color = Color(0x99FFF3DF), fontSize = 17.sp),
-    )
-
-    AnimatedVisibility(
-      visible = showPlaybackChrome || showPlaybackMenu,
-      enter = fadeIn(animationSpec = tween(durationMillis = 300)),
-      exit = fadeOut(animationSpec = tween(durationMillis = 1_800)),
-      modifier = Modifier.align(Alignment.BottomStart),
-    ) {
-      Column(
-        modifier = Modifier
-          .fillMaxWidth()
-          .padding(horizontal = 64.dp, vertical = 34.dp),
-      ) {
-        BasicText(
-          text = item.metaLine,
-          style = TextStyle(color = Color(0xA6FFF3DF), fontSize = 17.sp),
-        )
-        if (playbackStatusText.isNotBlank()) {
-          Spacer(modifier = Modifier.height(10.dp))
-          BasicText(
-            text = playbackStatusText,
-            style = TextStyle(color = Color(0x73FFF3DF), fontSize = 14.sp),
-          )
-        }
-        Spacer(modifier = Modifier.height(16.dp))
-        thumbnailStrip()
-      }
-    }
-
-    if (foregroundVisible) when (imageLoadState) {
-      ExhibitionImageLoadState.Loading -> ExhibitionStatus(
-        modifier = Modifier.align(Alignment.Center),
-        title = "正在布展",
-        detail = item.captionTitle,
-      )
-      ExhibitionImageLoadState.Error -> ExhibitionStatus(
-        modifier = Modifier.align(Alignment.Center),
-        title = "图片加载失败",
-        detail = item.displayImageUrl,
-      )
-      ExhibitionImageLoadState.Ready -> Unit
-    }
-  }
-}
-
-@Composable
-private fun PlaybackMenuOverlay(
-  albumTitle: String,
-  currentIndex: Int,
-  itemCount: Int,
-  menuItems: List<String>,
-  selectedIndex: Int,
-) {
-  Column(
-    modifier = Modifier
-      .padding(start = 42.dp, top = 92.dp)
-      .width(500.dp)
-      .background(Color(0x7A050607), RoundedCornerShape(10.dp))
-      .border(1.dp, Color.White.copy(alpha = 0.18f), RoundedCornerShape(10.dp))
-      .padding(horizontal = 18.dp, vertical = 18.dp),
-  ) {
-    BasicText(
-      text = albumTitle.ifBlank { "播放相册" },
-      style = TextStyle(color = Color(0xFFD69A45), fontSize = 26.sp, fontWeight = FontWeight.SemiBold),
-    )
-    Spacer(modifier = Modifier.height(8.dp))
-    BasicText(
-      text = "${currentIndex + 1} / $itemCount",
-      style = TextStyle(color = Color(0xCCFFF3DF), fontSize = 19.sp),
-    )
-    Spacer(modifier = Modifier.height(32.dp))
-    menuItems.forEachIndexed { index, label ->
-      PlaybackMenuRow(
-        icon = when (index) {
-          0 -> "⌘"
-          1 -> "▣"
-          2 -> "↻"
-          3 -> "ⓘ"
-          else -> "↩"
-        },
-        label = label,
-        subLabel = if (index == 2) "关闭" else "",
-        selected = index == selectedIndex,
-      )
-      if (index == 3) {
-        Spacer(modifier = Modifier.height(18.dp))
-        Box(modifier = Modifier.fillMaxWidth().height(1.dp).background(Color.White.copy(alpha = 0.16f)))
-        Spacer(modifier = Modifier.height(18.dp))
-      }
-    }
-  }
-}
-
-@Composable
-private fun PlaybackMenuRow(icon: String, label: String, subLabel: String, selected: Boolean) {
-  Row(
-    modifier = Modifier
-      .fillMaxWidth()
-      .height(76.dp)
-      .background(if (selected) Color(0x1FD69A45) else Color.Transparent, RoundedCornerShape(7.dp))
-      .border(if (selected) 2.dp else 0.dp, if (selected) Color(0xFFD69A45) else Color.Transparent, RoundedCornerShape(7.dp))
-      .padding(horizontal = 18.dp),
-    verticalAlignment = Alignment.CenterVertically,
-  ) {
-    BasicText(text = icon, style = TextStyle(color = Color(0xDDEDE3D3), fontSize = 25.sp))
-    Spacer(modifier = Modifier.width(28.dp))
-    Column(modifier = Modifier.weight(1f)) {
-      BasicText(text = label, style = TextStyle(color = Color.White, fontSize = 24.sp, fontWeight = FontWeight.Medium))
-      if (subLabel.isNotBlank()) {
-        Spacer(modifier = Modifier.height(3.dp))
-        BasicText(text = subLabel, style = TextStyle(color = Color(0x99FFF3DF), fontSize = 17.sp))
-      }
-    }
-    BasicText(text = "›", style = TextStyle(color = Color(0xDDEDE3D3), fontSize = 32.sp))
-  }
-}
-
-@Composable
-private fun ImageStage(
-  imageLoader: ImageLoader,
-  item: TvPlaylistItem,
-  foregroundVisible: Boolean,
-  motionProgress: Float,
-  portraitVariant: PortraitLayoutVariant?,
-  onLoading: () -> Unit,
-  onReady: (Int, Int) -> Unit,
-  onError: () -> Unit,
-) {
-  val context = LocalContext.current
-  val foregroundRequest = ImageRequest.Builder(context).data(item.displayImageUrl).build()
-  val backgroundUrl = item.backgroundImageUrl.ifBlank { item.displayImageUrl }
-  val backgroundRequest = ImageRequest.Builder(context).data(backgroundUrl).build()
-  val scale = foregroundMotionScale(portraitVariant, motionProgress)
-  val translateX = 0f
-  val translateY = foregroundMotionTranslationY(portraitVariant, motionProgress)
-
-  BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
-    if (shouldRenderBlurredBackground(portraitVariant)) {
-      AsyncImage(
-        model = backgroundRequest,
-        imageLoader = imageLoader,
-        contentDescription = item.captionTitle,
-        contentScale = ContentScale.Crop,
-        modifier = Modifier
-          .fillMaxSize()
-          .graphicsLayer {
-            scaleX = 1.08f + 0.025f * motionProgress
-            scaleY = 1.08f + 0.025f * motionProgress
-          }
-          .blur(22.dp),
-      )
-      Box(modifier = Modifier.fillMaxSize().background(Color(0x22000000)))
-    } else {
-      Box(modifier = Modifier.fillMaxSize().background(Color(0xFF050505)))
-    }
-
-    val photoFrame = when (portraitVariant) {
-      PortraitLayoutVariant.PhotoRight -> portraitPhotoRightFrame()
-      PortraitLayoutVariant.PhotoLeft -> portraitPhotoLeftFrame()
-      else -> null
-    }
-    val foregroundModifier = Modifier.graphicsLayer {
-      scaleX = scale
-      scaleY = scale
-      translationX = translateX
-      translationY = translateY
-    }
-    if (!foregroundVisible) {
-      return@BoxWithConstraints
-    }
-
-    if (photoFrame == null) {
-      AsyncImage(
-        model = foregroundRequest,
-        imageLoader = imageLoader,
-        contentDescription = item.captionTitle,
-        contentScale = foregroundContentScale(portraitVariant),
-        onError = { onError() },
-        onLoading = { onLoading() },
-        onSuccess = { state -> onReady(state.result.image.width, state.result.image.height) },
-        modifier = Modifier.fillMaxSize().then(foregroundModifier),
-      )
-    } else {
-      Box(
-        modifier = Modifier
-          .padding(
-            start = maxWidth * (photoFrame.left / CinematicCaptionCanvasWidth),
-            top = maxHeight * (photoFrame.top / CinematicCaptionCanvasHeight),
-          )
-          .width(maxWidth * (photoFrame.width / CinematicCaptionCanvasWidth))
-          .height(maxHeight * (photoFrame.height / CinematicCaptionCanvasHeight))
-          .clipToBounds(),
-      ) {
-        AsyncImage(
-          model = foregroundRequest,
-          imageLoader = imageLoader,
-          contentDescription = item.captionTitle,
-          contentScale = ContentScale.Crop,
-          onError = { onError() },
-          onLoading = { onLoading() },
-          onSuccess = { state -> onReady(state.result.image.width, state.result.image.height) },
-          modifier = Modifier.fillMaxSize().then(foregroundModifier),
-        )
-      }
-    }
-  }
-}
-
-@Composable
-private fun OverlayStage() {
-  Box(
-    modifier = Modifier
-      .fillMaxSize()
-      .background(
-        Brush.radialGradient(
-          colors = listOf(Color.Transparent, Color(0x26000000), Color(0x62000000)),
-          radius = 1_150f,
-        ),
-      ),
-  )
-  Box(
-    modifier = Modifier
-      .fillMaxSize()
-      .background(
-        Brush.verticalGradient(
-          listOf(Color.Transparent, Color(0x12000000), Color(0x68000000)),
-        ),
-      ),
-  )
-}
-
-@Composable
-private fun CaptionStage(
-  item: TvPlaylistItem,
-  narrationVariant: TvNarrationVariant?,
-  portraitVariant: PortraitLayoutVariant?,
-  textAlpha: Float,
-  textOffset: Float,
-) {
-  BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
-    val lines = item.cinematicNarrationLines(narrationVariant)
     val density = LocalDensity.current
-    val designLines = cinematicCaptionDesignLines(portraitVariant)
-    val metaSpec = when (portraitVariant) {
-      PortraitLayoutVariant.PhotoRight -> portraitPhotoRightMetaSpec()
-      PortraitLayoutVariant.PhotoLeft -> portraitPhotoLeftMetaSpec()
-      PortraitLayoutVariant.Center -> portraitCenterMetaSpec()
-      null -> landscapeMetaSpec()
-    }
-    val allSpecs = if (item.topMetaLine.isNotBlank()) {
-      listOf(metaSpec) + designLines
-    } else {
-      designLines
-    }
-    val safeArea = cinematicSubtitleArea(allSpecs)
-    val stageWidth = maxWidth
-    val stageHeight = maxHeight
-    Box(
-      modifier = Modifier
-        .fillMaxSize()
-        .background(
-          Brush.verticalGradient(
-            colorStops = arrayOf(
-              0.00f to Color.Transparent,
-              0.54f to Color.Transparent,
-              0.76f to Color(0x52000000),
-              1.00f to Color(0xB8000000),
-            ),
-          ),
-        ),
-    )
-    Box(
-      modifier = Modifier
-        .padding(
-          start = stageWidth * safeArea.x,
-          top = stageHeight * safeArea.y,
-        )
-        .width(stageWidth * safeArea.w)
-        .height(stageHeight * safeArea.h)
-        .graphicsLayer {
-          alpha = textAlpha.coerceIn(0f, 1f)
-          translationY = textOffset
-        },
-    ) {
-      val renderedLines = buildList {
-        if (item.topMetaLine.isNotBlank()) {
-          add(Triple(item.topMetaLine, metaSpec, CaptionRole.Normal))
+    val widthPixels = with(density) { maxWidth.toPx() }
+    val heightPixels = with(density) { maxHeight.toPx() }
+    val actualScale = min(widthPixels / 1920f, heightPixels / 1080f)
+    val viewport = IntSize(widthPixels.toInt(), heightPixels.toInt())
+    LaunchedEffect(identity, retry, viewport, measurer) {
+      if (renderCache.poster?.identity == identity && playbackSession.ready) return@LaunchedEffect
+      if (renderCache.current?.identity == identity && renderCache.current?.viewport == viewport && playbackSession.ready) return@LaunchedEffect
+      loadFailed = false
+      val cachedAlbum = (renderCache.poster?.identity ?: renderCache.current?.identity)?.albumId
+      if (cachedAlbum != null && cachedAlbum != identity.albumId) renderCache.clear()
+      val source = currentItems.filter { it.albumId == identity.albumId }.distinctBy { it.photoId }
+      val index = source.indexOfFirst { it.photoId == identity.photoId }
+      val neighbors = if (index >= 0) (1 until source.size).take(2).map { source[(index + it) % source.size] } else emptyList()
+      if (playbackMode == AlbumPlaybackMode.Auto && snapshot.posterImageUrl.isNotBlank()) {
+        fun posterRequest(url: String) = ImageRequest.Builder(context)
+          .data(url).size(1920, 1080).allowHardware(false).build()
+        val image = try {
+          val result = withTimeoutOrNull(4_000) { imageLoader.execute(posterRequest(snapshot.posterImageUrl)) }
+          ((result as? SuccessResult)?.image as? BitmapImage)?.bitmap
+        } catch (cancelled: CancellationException) { throw cancelled } catch (_: Exception) { null }
+        if (image != null && image.width == 1920 && image.height == 1080) {
+          if (!playbackSession.markReady(identity, emptyList(), currentAuthorized,
+              replaceReadyLayout = renderCache.current?.identity == identity)) return@LaunchedEffect
+          val duration = maxOf(intervalMillis, snapshot.durationMs)
+          renderCache.previous = null
+          renderCache.current = null
+          renderCache.currentElapsed = 0
+          renderCache.poster = AlbumPosterFrame(identity, image.asImageBitmap(), duration)
+          renderCache.failedPhotos.remove(identity.photoId)
+          currentPhotoReady(snapshot.copy(durationMs = duration))
+          if (BuildConfig.DEBUG) Log.d("AlbumPlayback", "ready photo=${identity.photoId} visit=${identity.nonce} mode=Poster duration=$duration reference=false")
+          neighbors.firstOrNull()?.takeIf { it.photoId in currentAuthorized && it.posterImageUrl.isNotBlank() }
+            ?.let { imageLoader.enqueue(posterRequest(it.posterImageUrl)) }
+          return@LaunchedEffect
         }
-        designLines.forEachIndexed { index, spec ->
-          val line = lines.getOrNull(index) ?: return@forEachIndexed
-          val role = when {
-            lines.size >= 3 && index == 1 -> CaptionRole.Emphasis
-            index == lines.lastIndex -> CaptionRole.Soft
-            else -> CaptionRole.Normal
+      }
+      suspend fun decode(photo: TvPlaylistItem, width: Int, height: Int): AlbumDecodedPhoto? {
+        return try {
+          val result = withTimeoutOrNull(10_000) {
+            imageLoader.execute(ImageRequest.Builder(context).data(photo.originalImageUrl.ifBlank { photo.displayImageUrl }).size(width, height).allowHardware(false).build())
           }
-          add(Triple(line, spec, role))
+          (result as? SuccessResult)?.let {
+            AlbumDecodedPhoto(photo, it.image.asPainter(context, FilterQuality.Medium), it.image.width, it.image.height, (it.image as? BitmapImage)?.bitmap)
+          }
+        } catch (cancelled: CancellationException) { throw cancelled } catch (_: Exception) { null }
+      }
+      val neighborJobs = neighbors.map { photo -> async { decode(photo, 1440, 1080) } }
+      var main = decode(currentItem, widthPixels.toInt().coerceAtLeast(1), heightPixels.toInt().coerceAtLeast(1))
+      if (main == null) {
+        delay(500)
+        val refreshed = currentItem
+        val fallback = if (refreshed.originalImageUrl != item.originalImageUrl) refreshed else
+          refreshed.copy(originalImageUrl = refreshed.aiImageUrl.ifBlank { refreshed.displayImageUrl })
+        main = decode(fallback, widthPixels.toInt().coerceAtLeast(1), heightPixels.toInt().coerceAtLeast(1))
+        if (main == null && refreshed.displayImageUrl.isNotBlank() && refreshed.displayImageUrl != fallback.originalImageUrl) {
+          main = decode(refreshed.copy(originalImageUrl = refreshed.displayImageUrl),
+            widthPixels.toInt().coerceAtLeast(1), heightPixels.toInt().coerceAtLeast(1))
         }
       }
-      renderedLines.forEach { (line, spec, role) ->
-        val displayLines = cinematicDisplayLines(
-          text = line,
-          role = role,
-          wrapEmphasis = portraitEmphasisWrapEnabled(portraitVariant),
-        )
-        val displayText = displayLines.joinToString("\n")
-        val fit = cinematicCaptionFit(displayLines, spec, role)
-        val fittedLineHeight = (fit.fontSize.toFloat() * spec.lineHeight / spec.fontSize).toInt()
-        val fontSize = with(density) {
-          (stageHeight.toPx() * fit.fontSize / CinematicCaptionCanvasHeight).toSp()
+      // Neighbors may use the preparation window, but cannot delay a usable main photo indefinitely.
+      if (main != null) withTimeoutOrNull(3_000) { neighborJobs.forEach { it.join() } }
+      val readyNeighbors = neighborJobs.filter { it.isCompleted && !it.isCancelled }.mapNotNull { it.await() }
+        .filter { it.item.photoId in currentAuthorized }
+      neighborJobs.filter { !it.isCompleted }.forEach { it.cancelAndJoin() }
+      if (identity != playbackSession.currentIdentity || item.photoId !in currentAuthorized) return@LaunchedEffect
+      if (main == null) {
+        loadFailed = true
+        renderCache.failedPhotos.add(identity.photoId)
+        if (currentAutoplay && currentAuthorized.size > 1 && !renderCache.failedPhotos.containsAll(currentAuthorized)) {
+          delay(2_000)
+          if (!isPaused && foreground) currentAutoNext()
         }
-        val lineHeight = with(density) {
-          (stageHeight.toPx() * fittedLineHeight / CinematicCaptionCanvasHeight).toSp()
+        return@LaunchedEffect
+      }
+      val selectedMode = albumPlaybackMode(playbackMode, visitNonce - 1, readyNeighbors.size + 1, widthPixels >= 960)
+      val themeCandidates = albumThemeCandidates(snapshot.photoId, themeId).let {
+        if (snapshot.compositionHint == null || widthPixels < 960 || selectedMode != AlbumPlaybackMode.SlowPan) it.take(1) else it
+      }.map(::albumReferencePortraitTheme)
+      val (selectedTheme, measured) = try {
+        selectAlbumMeasuredTheme(themeCandidates) { theme ->
+          val candidate = buildAlbumMeasuredLayout(snapshot, theme, selectedMode, main.width, main.height, measurer,
+            maxOf(18_000, intervalMillis, snapshot.durationMs), widthPixels < 960, actualScale)
+          if (candidate.poster || candidate.kind != AlbumTextLayout.Themed || albumHasReadableOverlay(main, candidate, theme)) candidate else
+            buildAlbumMeasuredLayout(snapshot, theme, selectedMode, main.width, main.height, measurer,
+              maxOf(18_000, intervalMillis, snapshot.durationMs), widthPixels < 960, actualScale, allowOverlay = false)
         }
-        val letterSpacing = with(density) {
-          (stageHeight.toPx() * fit.letterSpacing / CinematicCaptionCanvasHeight).toSp()
-        }
-        BasicText(
-          modifier = Modifier
-            .padding(
-              start = stageWidth * ((spec.left - safeArea.x * CinematicCaptionCanvasWidth) / CinematicCaptionCanvasWidth),
-              top = stageHeight * ((spec.top - safeArea.y * CinematicCaptionCanvasHeight) / CinematicCaptionCanvasHeight),
-            )
-            .width(stageWidth * (spec.width / CinematicCaptionCanvasWidth))
-            .height(stageHeight * (spec.height / CinematicCaptionCanvasHeight)),
-          maxLines = if (role == CaptionRole.Emphasis) 2 else 1,
-          overflow = TextOverflow.Visible,
-          softWrap = false,
-          text = cinematicCaptionText(displayText, role),
-          style = cinematicSubtitleTextStyle(
-            role = role,
-            fontSize = fontSize,
-            letterSpacing = letterSpacing,
-            lineHeight = lineHeight,
-          ),
-        )
+      } catch (_: IllegalArgumentException) {
+        loadFailed = true
+        return@LaunchedEffect
+      }
+      val photos = listOf(main) + readyNeighbors
+      val referenceAssets = prepareAlbumReferenceAssets(photos, selectedMode, measured, measurer, actualScale,
+        renderCache.splitSeed xor playbackSessionSeed xor identity.hashCode())
+      val background = if (referenceAssets != null) null else withContext(Dispatchers.Default) { albumSoftBackground(main.bitmap) }
+      val textBackground = if (referenceAssets != null || !measured.poster) null else withContext(Dispatchers.Default) {
+        albumTextBackdrop(if (measured.landscape) albumSoftBackground(main.bitmap, containForeground = true) else background,
+          measured, selectedTheme, if (measured.landscape) albumProtectedSubjectBounds(snapshot.compositionHint,
+            main.width, main.height, snapshot.mediaWidth, snapshot.mediaHeight).orEmpty() else emptyList())
+      }
+      val textRasters = if (referenceAssets != null) emptyMap() else albumTextRasters(measured, actualScale)
+      if (!playbackSession.markReady(identity, readyNeighbors.map { it.item }, currentAuthorized,
+          replaceReadyLayout = renderCache.current?.identity == identity)) return@LaunchedEffect
+      renderCache.poster = null
+      renderCache.previous = renderCache.current?.takeIf { it.identity.photoId in currentAuthorized }
+      renderCache.previousElapsed = renderCache.currentElapsed
+      renderCache.currentElapsed = 0
+      renderCache.current = AlbumRenderedScene(identity, photos, measured, selectedTheme, selectedMode, reducedMotion,
+        entryMillis = if (reducedMotion || isPaused) 0 else 900, photoIndex = currentIndex, photoCount = itemCount,
+        background = background, textBackground = textBackground, textRasters = textRasters, referenceAssets = referenceAssets, viewport = viewport)
+      elapsed = 0
+      renderCache.failedPhotos.remove(identity.photoId)
+      currentPhotoReady(snapshot.copy(durationMs = renderCache.current!!.durationMillis))
+      if (BuildConfig.DEBUG) Log.d("AlbumPlayback", "ready photo=${identity.photoId} visit=${identity.nonce} theme=${selectedTheme.id} mode=$selectedMode layout=${measured.kind} pages=${measured.readingPages.size} duration=${renderCache.current!!.durationMillis} titleLines=${measured.title?.layout?.lineCount ?: 0} reference=${referenceAssets != null} referencePages=${referenceAssets?.readingPages?.size ?: 0} referenceOverflow=${listOfNotNull(referenceAssets?.title, referenceAssets?.description, referenceAssets?.closing).any { it.overflows }}")
+      if (BuildConfig.DEBUG && selectedMode == AlbumPlaybackMode.Split) {
+        Log.d("AlbumPlayback", "split visit=${identity.nonce} plans=${referenceAssets?.splitCompositions}")
       }
     }
-  }
-}
-
-@Composable
-private fun ExhibitionStatus(modifier: Modifier, title: String, detail: String) {
-  Column(modifier = modifier, horizontalAlignment = Alignment.CenterHorizontally) {
-    BasicText(
-      text = title,
-      style = TextStyle(
-        color = Color(0xFFD69A45),
-        fontSize = 24.sp,
-        fontWeight = FontWeight.SemiBold,
-      ),
-    )
-    if (detail.isNotBlank()) {
-      Spacer(modifier = Modifier.height(10.dp))
-      BasicText(
-        text = detail.take(80),
-        style = TextStyle(color = Color(0xA6FFF3DF), fontSize = 14.sp),
+    val scene = renderCache.current?.takeIf { it.identity.albumId == item.albumId && it.identity.photoId in authorized }
+    val poster = renderCache.poster?.takeIf { it.identity.albumId == item.albumId && it.identity.photoId in authorized }
+    LaunchedEffect(identity, poster) {
+      if (poster?.identity != identity) return@LaunchedEffect
+      // The whole poster is one still frame. Only the autoplay clock needs to run.
+      while (true) {
+        val time = playbackSession.tick(identity, android.os.SystemClock.uptimeMillis(), isPaused, foreground)
+        if (time >= poster.durationMillis && !isPaused && foreground && currentAutoplay) {
+          currentAutoNext()
+          return@LaunchedEffect
+        }
+        delay(100)
+      }
+    }
+    LaunchedEffect(identity, scene, viewport) {
+      if (scene?.identity != identity || scene.viewport != viewport) {
+        playbackSession.suspendClock()
+        return@LaunchedEffect
+      }
+      var advanced = false
+      var visibleSegment = -1
+      while (true) {
+        withFrameMillis { now ->
+          elapsed = playbackSession.tick(identity, now, isPaused, foreground)
+          renderCache.currentElapsed = elapsed
+          val entry = scene.entryMillis
+          val segment = albumSequenceFrame(scene.readingSequence, (elapsed - entry).coerceAtLeast(0), reducedMotion).index
+          if (BuildConfig.DEBUG && segment != visibleSegment) {
+            visibleSegment = segment
+            Log.d("AlbumPlayback", "segment photo=${identity.photoId} index=$segment/${scene.readingSequence.segments.size} elapsed=$elapsed")
+          }
+          if (elapsed >= entry + scene.durationMillis && !advanced && !isPaused && foreground && currentAutoplay) {
+            advanced = true
+            currentAutoNext()
+          }
+          if (elapsed >= entry) renderCache.previous = null
+        }
+      }
+    }
+    val ready = poster?.identity == identity || (scene?.identity == identity && scene.viewport == viewport)
+    var showLoading by remember(identity, retry) { mutableStateOf(false) }
+    LaunchedEffect(identity, retry, ready) {
+      if (!ready) {
+        delay(500)
+        showLoading = true
+      }
+    }
+    val textVisible = ready && !controlsOpen && !snapshot.silent
+    // A finished poster has its lettering baked in. Show the original under the controls.
+    val hidePoster = controlsOpen || (!ready && snapshot.silent)
+    if (poster != null && hidePoster) {
+      AsyncImage(
+        model = item.originalImageUrl.ifBlank { item.aiImageUrl.ifBlank { item.displayImageUrl } },
+        imageLoader = imageLoader,
+        contentDescription = null,
+        contentScale = ContentScale.Fit,
+        modifier = Modifier.fillMaxSize(),
       )
     }
-  }
-}
-
-private enum class ExhibitionImageLoadState {
-  Loading,
-  Ready,
-  Error,
-}
-
-internal enum class CaptionRole {
-  Normal,
-  Emphasis,
-  Soft,
-}
-
-internal enum class PortraitLayoutVariant {
-  Center,
-  PhotoRight,
-  PhotoLeft,
-}
-
-internal data class CinematicCaptionLineSpec(
-  val fontSize: Int,
-  val height: Int,
-  val left: Int,
-  val letterSpacing: Int,
-  val lineHeight: Int,
-  val top: Int,
-  val width: Int,
-)
-
-internal data class CinematicPhotoFrame(
-  val height: Int,
-  val left: Int,
-  val top: Int,
-  val width: Int,
-)
-
-internal data class CinematicCaptionFit(
-  val fontSize: Int,
-  val letterSpacing: Int,
-)
-
-private const val CinematicCaptionCanvasWidth = 3840f
-private const val CinematicCaptionCanvasHeight = 2160f
-private val cinematicHandwrittenFontFamily = FontFamily(Font(R.font.shangshou_zhuiguang))
-private val cinematicSupportingFontFamily = FontFamily(Font(R.font.lxgw_heart_serif_chs))
-
-private fun cinematicCaptionDesignLines(
-  portraitVariant: PortraitLayoutVariant?,
-): List<CinematicCaptionLineSpec> {
-  return when (portraitVariant) {
-    null -> cinematicCaptionDesignLines()
-    PortraitLayoutVariant.Center -> portraitOverlayCaptionDesignLines()
-    PortraitLayoutVariant.PhotoRight -> portraitPhotoRightCaptionDesignLines()
-    PortraitLayoutVariant.PhotoLeft -> portraitPhotoLeftCaptionDesignLines()
-  }
-}
-
-internal fun portraitLayoutVariantFor(photoId: String, sessionSeed: Int = 0): PortraitLayoutVariant {
-  return PortraitLayoutVariant.Center
-}
-
-internal fun cinematicCaptionDesignLines(): List<CinematicCaptionLineSpec> {
-  return listOf(
-    CinematicCaptionLineSpec(
-      left = 730,
-      top = 1524,
-      width = 2380,
-      height = 90,
-      fontSize = 88,
-      lineHeight = 104,
-      letterSpacing = 42,
-    ),
-    CinematicCaptionLineSpec(
-      left = 730,
-      top = 1691,
-      width = 2380,
-      height = 240,
-      fontSize = 240,
-      lineHeight = 240,
-      letterSpacing = 2,
-    ),
-    CinematicCaptionLineSpec(
-      left = 930,
-      top = 1960,
-      width = 1980,
-      height = 84,
-      fontSize = 84,
-      lineHeight = 100,
-      letterSpacing = 36,
-    ),
-  )
-}
-
-internal fun portraitPhotoFrame(): CinematicPhotoFrame {
-  return CinematicPhotoFrame(
-    left = 1313,
-    top = 0,
-    width = 1215,
-    height = 2160,
-  )
-}
-
-internal fun portraitPhotoRightFrame(): CinematicPhotoFrame {
-  return CinematicPhotoFrame(
-    left = 2341,
-    top = 0,
-    width = 1215,
-    height = 2160,
-  )
-}
-
-internal fun portraitPhotoLeftFrame(): CinematicPhotoFrame {
-  return CinematicPhotoFrame(
-    left = 284,
-    top = 0,
-    width = 1215,
-    height = 2160,
-  )
-}
-
-internal fun landscapeMetaSpec(): CinematicCaptionLineSpec {
-  return CinematicCaptionLineSpec(
-    left = 300,
-    top = 130,
-    width = 3240,
-    height = 76,
-    fontSize = 63,
-    lineHeight = 76,
-    letterSpacing = 22,
-  )
-}
-
-internal fun portraitCenterMetaSpec(): CinematicCaptionLineSpec {
-  return CinematicCaptionLineSpec(
-    left = 1360,
-    top = 130,
-    width = 1120,
-    height = 76,
-    fontSize = 63,
-    lineHeight = 76,
-    letterSpacing = 22,
-  )
-}
-
-internal fun portraitOverlayCaptionDesignLines(): List<CinematicCaptionLineSpec> {
-  return listOf(
-    CinematicCaptionLineSpec(
-      left = 1070,
-      top = 1390,
-      width = 1700,
-      height = 82,
-      fontSize = 68,
-      lineHeight = 82,
-      letterSpacing = 22,
-    ),
-    CinematicCaptionLineSpec(
-      left = 970,
-      top = 1510,
-      width = 1900,
-      height = 320,
-      fontSize = 180,
-      lineHeight = 180,
-      letterSpacing = 2,
-    ),
-    CinematicCaptionLineSpec(
-      left = 1170,
-      top = 1850,
-      width = 1500,
-      height = 90,
-      fontSize = 76,
-      lineHeight = 90,
-      letterSpacing = 28,
-    ),
-  )
-}
-
-internal fun portraitPhotoRightMetaSpec(): CinematicCaptionLineSpec {
-  return CinematicCaptionLineSpec(
-    left = 269,
-    top = 130,
-    width = 1920,
-    height = 76,
-    fontSize = 63,
-    lineHeight = 76,
-    letterSpacing = 22,
-  )
-}
-
-internal fun portraitPhotoLeftMetaSpec(): CinematicCaptionLineSpec {
-  return CinematicCaptionLineSpec(
-    left = 1594,
-    top = 130,
-    width = 1977,
-    height = 76,
-    fontSize = 63,
-    lineHeight = 76,
-    letterSpacing = 22,
-  )
-}
-
-internal fun portraitPhotoRightCaptionDesignLines(): List<CinematicCaptionLineSpec> {
-  return listOf(
-    CinematicCaptionLineSpec(
-      left = 221,
-      top = 1030,
-      width = 1900,
-      height = 82,
-      fontSize = 68,
-      lineHeight = 82,
-      letterSpacing = 22,
-    ),
-    CinematicCaptionLineSpec(
-      left = 221,
-      top = 1200,
-      width = 1900,
-      height = 590,
-      fontSize = 276,
-      lineHeight = 276,
-      letterSpacing = 2,
-    ),
-    CinematicCaptionLineSpec(
-      left = 221,
-      top = 1850,
-      width = 1900,
-      height = 100,
-      fontSize = 82,
-      lineHeight = 100,
-      letterSpacing = 26,
-    ),
-  )
-}
-
-internal fun portraitPhotoLeftCaptionDesignLines(): List<CinematicCaptionLineSpec> {
-  return listOf(
-    CinematicCaptionLineSpec(
-      left = 1719,
-      top = 1030,
-      width = 1900,
-      height = 82,
-      fontSize = 68,
-      lineHeight = 82,
-      letterSpacing = 22,
-    ),
-    CinematicCaptionLineSpec(
-      left = 1719,
-      top = 1200,
-      width = 1900,
-      height = 490,
-      fontSize = 226,
-      lineHeight = 226,
-      letterSpacing = 2,
-    ),
-    CinematicCaptionLineSpec(
-      left = 1719,
-      top = 1750,
-      width = 1900,
-      height = 100,
-      fontSize = 82,
-      lineHeight = 100,
-      letterSpacing = 26,
-    ),
-  )
-}
-
-internal fun cinematicEmphasisLines(text: String): List<String> {
-  val characters = text.toList()
-  if (characters.size <= 8) return listOf(text)
-  if (characters.size <= 16) {
-    return listOf(
-      characters.take(8).joinToString(""),
-      characters.drop(8).joinToString(""),
-    )
-  }
-  val splitAt = kotlin.math.ceil(characters.size / 2.0).toInt()
-  return listOf(
-    characters.take(splitAt).joinToString(""),
-    characters.drop(splitAt).joinToString(""),
-  )
-}
-
-internal fun foregroundContentScale(
-  portraitVariant: PortraitLayoutVariant?,
-): ContentScale =
-  when (portraitVariant) {
-    PortraitLayoutVariant.Center -> ContentScale.Fit
-    PortraitLayoutVariant.PhotoRight,
-    PortraitLayoutVariant.PhotoLeft -> ContentScale.Crop
-    null -> ContentScale.Fit
-  }
-
-internal fun shouldRenderBlurredBackground(
-  portraitVariant: PortraitLayoutVariant?,
-): Boolean = true
-
-internal fun foregroundRevealDelayMillis(): Long = 200L
-
-internal fun foregroundMotionScale(
-  portraitVariant: PortraitLayoutVariant?,
-  motionProgress: Float,
-): Float = if (portraitVariant == null) 1f else 1f + 0.045f * motionProgress
-
-internal fun foregroundMotionTranslationY(
-  portraitVariant: PortraitLayoutVariant?,
-  motionProgress: Float,
-): Float = if (portraitVariant == null) 0f else -12f * motionProgress
-
-internal fun cinematicDisplayLines(
-  text: String,
-  role: CaptionRole,
-  wrapEmphasis: Boolean,
-): List<String> =
-  if (role == CaptionRole.Emphasis && wrapEmphasis) cinematicEmphasisLines(text) else listOf(text)
-
-internal fun portraitEmphasisWrapEnabled(portraitVariant: PortraitLayoutVariant?): Boolean =
-  portraitVariant != null
-
-internal fun cinematicCaptionFit(
-  lines: List<String>,
-  spec: CinematicCaptionLineSpec,
-  role: CaptionRole,
-): CinematicCaptionFit {
-  val longestWidth = lines.maxOfOrNull {
-    cinematicCaptionEstimatedTextWidth(it, spec.fontSize, spec.letterSpacing, role)
-  } ?: 0f
-  val safeWidth = spec.width * 0.9f
-  if (longestWidth <= safeWidth) {
-    return CinematicCaptionFit(spec.fontSize, spec.letterSpacing)
-  }
-  val scale = (safeWidth / longestWidth).coerceIn(0f, 1f)
-  var fontSize = kotlin.math.floor(spec.fontSize * scale).toInt().coerceAtLeast(1)
-  var letterSpacing = kotlin.math.floor(spec.letterSpacing * scale).toInt().coerceAtLeast(0)
-  while (
-    fontSize > 1 &&
-    lines.any { cinematicCaptionEstimatedTextWidth(it, fontSize, letterSpacing, role) > safeWidth }
-  ) {
-    fontSize -= 1
-  }
-  while (
-    letterSpacing > 0 &&
-    lines.any { cinematicCaptionEstimatedTextWidth(it, fontSize, letterSpacing, role) > safeWidth }
-  ) {
-    letterSpacing -= 1
-  }
-  return CinematicCaptionFit(fontSize, letterSpacing)
-}
-
-internal fun cinematicCaptionFittedFontSize(
-  line: String,
-  spec: CinematicCaptionLineSpec,
-  role: CaptionRole,
-): Int {
-  val characters = line.count { !it.isWhitespace() }
-  if (characters <= 0) return spec.fontSize
-  val widthAtDesignSize = cinematicCaptionEstimatedTextWidth(line, spec.fontSize, spec.letterSpacing, role)
-  if (widthAtDesignSize <= spec.width) return spec.fontSize
-  val letterSpacingWidth = (characters - 1).coerceAtLeast(0) * spec.letterSpacing
-  val drawableWidth = (spec.width - letterSpacingWidth).coerceAtLeast(1)
-  val glyphRatio = cinematicCaptionAverageGlyphWidthRatio(role)
-  return kotlin.math.floor(drawableWidth / (characters * glyphRatio)).toInt().coerceAtLeast(1)
-}
-
-internal fun cinematicCaptionEstimatedTextWidth(
-  line: String,
-  fontSize: Int,
-  letterSpacing: Int,
-  role: CaptionRole = CaptionRole.Normal,
-): Float {
-  val characters = line.count { !it.isWhitespace() }
-  if (characters <= 0) return 0f
-  val letterSpacingWidth = (characters - 1).coerceAtLeast(0) * letterSpacing
-  return characters * fontSize * cinematicCaptionAverageGlyphWidthRatio(role) + letterSpacingWidth
-}
-
-private fun cinematicCaptionAverageGlyphWidthRatio(role: CaptionRole): Float =
-  when (role) {
-    CaptionRole.Emphasis -> 1.0f
-    CaptionRole.Normal -> 0.78f
-    CaptionRole.Soft -> 0.78f
-  }
-
-internal fun cinematicSubtitleArea(): TvSafeArea {
-  return cinematicSubtitleArea(cinematicCaptionDesignLines())
-}
-
-private fun cinematicSubtitleArea(lines: List<CinematicCaptionLineSpec>): TvSafeArea {
-  val left = lines.minOf { it.left }
-  val top = lines.minOf { it.top }
-  val right = lines.maxOf { it.left + it.width }
-  val bottom = lines.maxOf { it.top + it.height }
-  return TvSafeArea(
-    x = left / CinematicCaptionCanvasWidth,
-    y = top / CinematicCaptionCanvasHeight,
-    w = (right - left) / CinematicCaptionCanvasWidth,
-    h = (bottom - top) / CinematicCaptionCanvasHeight,
-  )
-}
-
-internal fun TvPlaylistItem.cinematicCaptionLines(
-  narrationVariant: TvNarrationVariant?,
-): List<String> {
-  if (narrationVariant != null) {
-    return cinematicNarrationLines(narrationVariant)
-  }
-  val text = withoutEnglishText(aiComment)
-    .ifBlank { withoutEnglishText(captionText) }
-    .replace(Regex("\\s+"), " ")
-    .trim('，', '。', ',', '.', ' ')
-  if (text.isBlank()) return emptyList()
-  val segments = text
-    .split('，', '。', '、', ',', '.', '；', ';')
-    .map { it.trim() }
-    .filter { it.isNotBlank() }
-  if (segments.size >= 2) return segments.take(3)
-  if (text.length <= 11) return listOf(text)
-  val lineCount = if (text.length <= 24) 2 else 3
-  val lineLength = kotlin.math.ceil(text.length.toDouble() / lineCount).toInt()
-  return text.chunked(lineLength).take(3)
-}
-
-internal fun TvPlaylistItem.cinematicNarrationLines(
-  narrationVariant: TvNarrationVariant?,
-): List<String> {
-  if (narrationVariant != null) {
-    return listOf(
-      narrationVariant.sceneDescription,
-      narrationVariant.handwrittenThought,
-      narrationVariant.lyricalClosure,
-    ).map(::withoutEnglishText)
-  }
-  return cinematicCaptionLines(narrationVariant = null)
-}
-
-internal fun TvPlaylistItem.selectedNarrationVariant(): TvNarrationVariant? {
-  val selectedText = aiComment.trim()
-  if (selectedText.isBlank()) return narrationVariants.firstOrNull()
-  narrationVariants.firstOrNull { variant ->
-    normalizeNarrationSelection(variant.asAiComment()) == normalizeNarrationSelection(selectedText)
-  }?.let { return it }
-  val customLines = selectedText
-    .lineSequence()
-    .map { it.trim() }
-    .filter { it.isNotBlank() }
-    .toList()
-  if (customLines.size == 3) {
-    return TvNarrationVariant(
-      sceneDescription = customLines[0],
-      handwrittenThought = customLines[1],
-      lyricalClosure = customLines[2],
-    )
-  }
-  return null
-}
-
-private fun TvNarrationVariant.asAiComment(): String =
-  listOf(sceneDescription, handwrittenThought, lyricalClosure).joinToString("\n")
-
-private fun normalizeNarrationSelection(text: String): String =
-  text.replace("\r\n", "\n")
-    .lineSequence()
-    .map { it.trim() }
-    .filter { it.isNotBlank() }
-    .joinToString("\n")
-
-private fun withoutEnglishText(text: String): String {
-  return text
-    .replace(Regex("[A-Za-z]+(?:['’-][A-Za-z]+)*"), " ")
-    .replace(Regex("\\s+([，。；、,.!?！？])"), "$1")
-    .replace(Regex("\\s+"), " ")
-    .trim('，', '。', '；', '、', ',', '.', '!', '?', '！', '？', ' ')
-}
-
-private fun cinematicCaptionText(line: String, role: CaptionRole): AnnotatedString {
-  if (role != CaptionRole.Emphasis) return AnnotatedString(line)
-  return buildAnnotatedString {
-    line.forEach { character ->
-      if (character in setOf('，', ',', '。', '.', '；', ';', '、')) {
-        withStyle(SpanStyle(color = Color(0xFFC43A32))) {
-          append(character)
+    val pageLabel = scene?.let { "${it.photoIndex + 1} / ${it.photoCount}" } ?: "${currentIndex + 1} / $itemCount"
+    val statusLabel = if (paused) "已暂停 · 确定继续    $pageLabel" else pageLabel
+    Canvas(Modifier.fillMaxSize().semantics {
+      contentDescription = "照片 $statusLabel" + if (textVisible) "\n${scene?.referenceAssets?.readingText ?: scene?.layout?.copy?.readingText ?: snapshot.posterText}" else ""
+    }) {
+      val scale = min(size.width / 1920f, size.height / 1080f)
+      val photoBottom = if (!chromeOpen) 1080f else if (controlsTop.isNaN()) 720f else
+        ((controlsTop - (size.height - 1080f * scale) / 2) / scale - 24f).coerceAtLeast(120f)
+      translate((size.width - 1920f * scale) / 2, (size.height - 1080f * scale) / 2) {
+        scale(scale, scale, Offset.Zero) {
+          if (poster != null && !hidePoster) {
+            drawImage(poster.image, topLeft = Offset.Zero)
+          } else if (scene != null) {
+            val entryProgress = if (!ready || reducedMotion || scene.entryMillis == 0) 1f else (elapsed / scene.entryMillis.toFloat()).coerceIn(0f, 1f)
+            renderCache.previous?.takeIf { ready && it.identity.photoId in authorized && it.identity.albumId == item.albumId }?.let {
+              drawAlbumScene(it, renderCache.previousElapsed, authorized, 1f - entryProgress, false, -1f,
+                photoBottom = photoBottom,
+                excludedPhotos = if (scene.mode == AlbumPlaybackMode.Gallery) scene.photos.map { p -> p.item.photoId }.toSet() else emptySet())
+            }
+            drawAlbumScene(scene.copy(reducedMotion = reducedMotion), if (ready) elapsed else renderCache.currentElapsed, authorized, entryProgress, textVisible, 1f,
+              fromScene = renderCache.previous.takeIf { ready }, transitionProgress = entryProgress, photoBottom = photoBottom)
+          }
         }
-      } else {
-        append(character)
       }
+    }
+    // A sibling behind the buttons receives only taps outside their bounds.
+    if (touchEnabled) {
+      Box(Modifier.matchParentSize().focusProperties { canFocus = false }
+        .clickable(interactionSource = playerInteraction, indication = null,
+          onClickLabel = if (controlsOpen) "收起" else "显示播放控制") {
+          if (controls.visible) controls.dismiss() else activate(AlbumControl.Modes)
+        })
+    }
+    val compact = maxWidth < 880.dp || maxHeight < 440.dp
+    if (ready && (paused || controlsOpen)) {
+      BasicText(if (controlsOpen) pageLabel else statusLabel,
+        Modifier.align(Alignment.TopEnd).padding(if (compact) 16.dp else 32.dp)
+          .background(Color(0xE6141816), RoundedCornerShape(8.dp)).padding(horizontal = 14.dp, vertical = 8.dp),
+        style = TextStyle(color = Color(0xFFFFF3DF), fontSize = if (compact) 15.sp else 18.sp))
+    }
+    if (!controlsOpen && !ready && (loadFailed || showLoading || (scene == null && poster == null))) {
+      Column(Modifier.align(Alignment.BottomCenter).padding(if (compact) 12.dp else 36.dp)
+        .background(Color(0xF2151917), RoundedCornerShape(12.dp)).padding(16.dp),
+        horizontalAlignment = Alignment.CenterHorizontally) {
+        BasicText(if (loadFailed) "照片暂时无法加载" else "正在准备照片", style = TextStyle(color = Color(0xFFFFF3DF), fontSize = 20.sp))
+        Spacer(Modifier.height(8.dp))
+        BasicText(if (loadFailed) "确定重试 · 左右切换照片 · 返回相册" else "图片与排版就绪后开始播放", style = TextStyle(color = Color(0xFFE0DDCF), fontSize = 15.sp))
+        if (loadFailed && touchEnabled) {
+          Spacer(Modifier.height(10.dp))
+          AlbumControlButton("重新加载", focused = true, compact = compact, modifier = Modifier.width(136.dp)) { activate(AlbumControl.Retry) }
+        }
+      }
+    }
+    if (chromeOpen) {
+      val feedback = when {
+        savingPlaybackPreferences -> "正在切换…"
+        playbackPreferencesMessage.contains("失败") -> playbackPreferencesMessage
+        loadFailed -> "照片加载失败，收起后按确定重试"
+        !ready -> "正在准备照片"
+        hasPosters && playbackMode == AlbumPlaybackMode.Auto && poster == null -> "这张照片暂无可用海报，已自动播放原图"
+        scene != null && playbackMode != AlbumPlaybackMode.Auto && scene.mode != playbackMode -> "图片不足或窗口较窄，当前使用慢推拉"
+        else -> ""
+      }
+      AlbumControlBar(controls, playbackMode, paused, compact, touchEnabled, savingPlaybackPreferences,
+        listOf(feedback, playbackStatusText).filter { it.isNotBlank() }.joinToString(" · "),
+        Modifier.align(Alignment.BottomCenter).padding(if (compact) 12.dp else 24.dp)
+          .onGloballyPositioned { controlsTop = it.positionInRoot().y }, ::activate)
+    }
+    if (controls.menuOpen) {
+      AlbumControlMenu(controls, paused, compact, touchEnabled,
+        Modifier.align(Alignment.CenterStart).padding(if (compact) 12.dp else 36.dp), ::activate)
     }
   }
 }
 
-internal fun cinematicSubtitleTextStyle(
-  role: CaptionRole,
-  fontSize: androidx.compose.ui.unit.TextUnit,
-  letterSpacing: androidx.compose.ui.unit.TextUnit,
-  lineHeight: androidx.compose.ui.unit.TextUnit,
-): TextStyle {
-  val baseColor = Color(0xFFF5E9D2)
-  val roleColor = when (role) {
-    CaptionRole.Emphasis -> Color(0xFFFFE7B8)
-    CaptionRole.Soft -> baseColor.copy(alpha = 0.86f)
-    CaptionRole.Normal -> baseColor.copy(alpha = 0.94f)
+internal fun albumPhotoSlots(mode: AlbumPlaybackMode, count: Int, bounds: Rect, progress: Float): List<Rect> {
+  val n = count.coerceIn(1, 3)
+  if (n == 1 || mode == AlbumPlaybackMode.SlowPan || mode == AlbumPlaybackMode.Auto) return listOf(bounds)
+  if (mode == AlbumPlaybackMode.Gallery) {
+    val side = bounds.width * if (n == 3) .20f else .26f
+    val gap = bounds.width * .02f
+    val main = bounds.width - (side + gap) * (n - 1)
+    val mainX = bounds.left + if (n == 3) side + gap else 0f
+    val mainRect = Rect(mainX, bounds.top, mainX + main, bounds.bottom)
+    val insetY = bounds.height * .075f
+    return listOf(mainRect) + if (n == 3) listOf(
+      Rect(bounds.left, bounds.top + insetY, bounds.left + side, bounds.bottom - insetY),
+      Rect(mainRect.right + gap, bounds.top + insetY, bounds.right, bounds.bottom - insetY),
+    ) else listOf(Rect(mainRect.right + gap, bounds.top + insetY, bounds.right, bounds.bottom - insetY))
   }
-  return TextStyle(
-    color = roleColor,
-    fontFamily = when (role) {
-      CaptionRole.Emphasis -> cinematicHandwrittenFontFamily
-      CaptionRole.Soft -> cinematicSupportingFontFamily
-      CaptionRole.Normal -> cinematicSupportingFontFamily
-    },
-    fontSize = fontSize,
-    fontWeight = when (role) {
-      CaptionRole.Emphasis -> FontWeight.Normal
-      CaptionRole.Soft -> FontWeight.Normal
-      CaptionRole.Normal -> FontWeight.Normal
-    },
-    lineHeight = lineHeight,
-    letterSpacing = letterSpacing,
-    textAlign = TextAlign.Center,
-    shadow = Shadow(
-      color = Color.Black.copy(alpha = 0.70f),
-      offset = Offset(0f, 4f),
-      blurRadius = 16f,
-    ),
-  )
+  val ratio = .6f - .1f * progress.coerceIn(0f, 1f)
+  val divider = bounds.left + bounds.width * ratio
+  val first = Rect(bounds.left, bounds.top, divider - 8f, bounds.bottom)
+  return listOf(first) + if (n == 3) listOf(
+    Rect(divider + 8f, bounds.top, bounds.right, bounds.center.y - 8f),
+    Rect(divider + 8f, bounds.center.y + 8f, bounds.right, bounds.bottom),
+  ) else listOf(Rect(divider + 8f, bounds.top, bounds.right, bounds.bottom))
 }
+
+internal fun albumPhotoScale(elapsed: Long, reducedMotion: Boolean): Float =
+  if (reducedMotion) 1f else .97f + .03f * ((1 - cos(2 * PI * (elapsed % 14_000) / 14_000)) / 2).toFloat()
+
+internal data class AlbumSequenceFrame(val index: Int, val alpha: Float)
+internal fun albumSequenceFrame(sequence: AlbumReadingSequence, elapsed: Long, reducedMotion: Boolean): AlbumSequenceFrame {
+  var start = 0L
+  sequence.segments.forEachIndexed { index, segment ->
+    val end = start + segment.durationMillis
+    if (elapsed < end || index == sequence.segments.lastIndex) return AlbumSequenceFrame(index, 1f)
+    if (elapsed < end + 350) {
+      val phase = elapsed - end
+      if (reducedMotion) return AlbumSequenceFrame(if (phase < 175) index else index + 1, 1f)
+      return if (phase < 175) AlbumSequenceFrame(index, (1f - phase / 150f).coerceAtLeast(0f))
+        else AlbumSequenceFrame(index + 1, ((phase - 200) / 150f).coerceAtLeast(0f))
+    }
+    start = end + 350
+  }
+  return AlbumSequenceFrame(sequence.segments.lastIndex, 1f)
+}
+
+internal fun albumEntryFrame(theme: AlbumTheme, elapsed: Long, description: Boolean, reducedMotion: Boolean): AlbumBreathingFrame {
+  if (reducedMotion) return AlbumBreathingFrame(1f, 0f, 1f)
+  if (elapsed >= 900) return albumBreathingFrame(theme, elapsed - 900, description)
+  val motion = theme.breathing
+  val p = ((elapsed - (900 - motion.entryMillis)).toFloat() / motion.entryMillis).coerceIn(0f, 1f)
+  val ease = (1 - cos(PI * p)).toFloat() / 2
+  val bounce = motion.entryBounce && !description
+  val bouncePhase = (1 - cos(PI * if (p < .65f) p / .65f else (p - .65f) / .35f)).toFloat() / 2
+  val scale = if (!bounce) 1f else if (p < .65f) .985f + .023f * bouncePhase else 1.008f - .008f * bouncePhase
+  val y = if (!bounce) motion.entryFloatPixels * (1 - ease) else if (p < .65f) 8f - 10f * bouncePhase else -2f + 2f * bouncePhase
+  return AlbumBreathingFrame(scale, y, ease)
+}
+
+private fun DrawScope.drawAlbumScene(scene: AlbumRenderedScene, elapsed: Long, authorized: Set<String>, alpha: Float, showText: Boolean, direction: Float,
+  fromScene: AlbumRenderedScene? = null, transitionProgress: Float = 1f, excludedPhotos: Set<String> = emptySet(), photoBottom: Float = 1080f) {
+  if (drawAlbumReferenceScene(scene, (elapsed - scene.entryMillis).coerceAtLeast(0), authorized - excludedPhotos,
+      alpha, showText, photoBottom)) return
+  val theme = scene.theme
+  val layout = scene.layout
+  val background = Color(0xFF606060)
+  val grey = if (theme.id == 9) ColorFilter.colorMatrix(ColorMatrix().apply { setToSaturation(0f) }) else null
+  drawRect(background.copy(alpha = alpha), size = Size(1920f, 1080f))
+  scene.background?.let { image ->
+    scale(1920f / image.width, 1080f / image.height, Offset.Zero) { drawImage(image, alpha = alpha, colorFilter = grey) }
+  }
+  fun drawTextBackground() { scene.textBackground?.let { image ->
+    scale(1920f / image.width, 1080f / image.height, Offset.Zero) { drawImage(image, alpha = alpha) }
+  } }
+  if (layout.poster && !layout.landscape && showText) drawTextBackground()
+  val readingTime = (elapsed - scene.entryMillis).coerceAtLeast(0)
+  val splitProgress = if (scene.reducedMotion) 1f else ((readingTime - layout.sequence.totalMillis / 2 + 600) / 1200f).coerceIn(0f, 1f)
+  val photos = scene.photos
+  val photoBounds = albumPhotoBoundsAboveControls(layout.photoBounds, photoBottom)
+  val slots = albumPhotoSlots(scene.mode, photos.size, photoBounds, splitProgress)
+  slots.forEachIndexed { index, target ->
+    val photo = photos[index]
+    if (photo.item.photoId !in authorized || photo.item.photoId in excludedPhotos) return@forEachIndexed
+    val previousIndex = if (scene.mode == AlbumPlaybackMode.Gallery) fromScene?.photos?.indexOfFirst { it.item.photoId == photo.item.photoId } ?: -1 else -1
+    val previousBounds = if (previousIndex >= 0 && fromScene != null) albumPhotoSlots(fromScene.mode, fromScene.photos.size,
+      albumPhotoBoundsAboveControls(fromScene.layout.photoBounds, photoBottom), 1f).getOrNull(previousIndex) else null
+    val bounds = if (previousBounds == null) target else albumInterpolateRect(previousBounds, target, transitionProgress)
+    val photoAlpha = if (previousBounds == null) alpha else 1f
+    val zoom = if (scene.mode == AlbumPlaybackMode.SlowPan) albumPhotoScale(readingTime, scene.reducedMotion) else 1f
+    // Fit against the smallest split window for the whole visit, so the divider never crops a face.
+    val minWidth = if (scene.mode == AlbumPlaybackMode.Split) photoBounds.width * (if (index == 0) .5f else .4f) - 8f else bounds.width
+    val fit = min(minWidth / photo.width, bounds.height / photo.height) * zoom
+    val imageSize = Size(photo.width * fit, photo.height * fit)
+    val galleryOffset = if (scene.mode == AlbumPlaybackMode.Gallery && !scene.reducedMotion && previousBounds == null) (1f - alpha) * direction * photoBounds.width * .18f else 0f
+    clipRect(photoBounds.left, photoBounds.top, photoBounds.right, photoBounds.bottom) {
+      if (scene.mode == AlbumPlaybackMode.Gallery) drawRoundRect(Color.Black.copy(alpha = .16f * alpha), Offset(bounds.left + galleryOffset, bounds.top + 8), bounds.size, androidx.compose.ui.geometry.CornerRadius(3f))
+      translate(bounds.center.x - imageSize.width / 2 + galleryOffset, bounds.center.y - imageSize.height / 2) {
+        with(photo.painter) { draw(imageSize, photoAlpha, grey) }
+      }
+    }
+  }
+  layout.panelBounds?.takeUnless { layout.poster }?.let { bounds ->
+    val color = layout.panelColor ?: background
+    drawRect(color.copy(alpha = color.alpha * alpha), bounds.topLeft, bounds.size)
+  }
+  if (!showText) return
+  if (layout.landscape) drawTextBackground()
+  val frame = albumSequenceFrame(layout.sequence, readingTime, scene.reducedMotion)
+  val segment = layout.sequence.segments[frame.index]
+  val textTime = if (scene.entryMillis == 0) elapsed + 900 else elapsed
+  fun drawBlock(block: AlbumMeasuredText?, description: Boolean = false, opacity: Float = 1f, static: Boolean = false) {
+    if (block == null) return
+    val motion = if (static) AlbumBreathingFrame(1f, 0f, if (scene.reducedMotion || textTime >= 900) 1f else albumEntryFrame(theme, textTime, true, false).alpha) else albumEntryFrame(theme, textTime, description, scene.reducedMotion)
+    translate(0f, motion.translationY) {
+      scale(motion.scale, motion.scale, block.pivot) {
+        val raster = scene.textRasters[block]
+        if (raster == null) drawText(block.layout, topLeft = block.position, alpha = opacity * motion.alpha)
+        else translate(raster.origin.x, raster.origin.y) {
+          scale(1f / raster.scale, 1f / raster.scale, Offset.Zero) { drawImage(raster.image, alpha = opacity * motion.alpha) }
+        }
+      }
+    }
+  }
+  when (segment.kind) {
+    AlbumReadingKind.First, AlbumReadingKind.Closing -> {
+      drawBlock(layout.title)
+      drawBlock(if (segment.kind == AlbumReadingKind.Closing || layout.copy.scene.isEmpty()) layout.closing else layout.scene, true, frame.alpha)
+    }
+    AlbumReadingKind.Reading -> drawBlock(layout.readingPages.getOrNull(segment.pageIndex), opacity = frame.alpha, static = true)
+    AlbumReadingKind.Metadata -> drawBlock(layout.metadataPages.getOrNull(segment.pageIndex), opacity = frame.alpha, static = true)
+  }
+  drawBlock(layout.metadata, static = true)
+  val anchor = layout.title?.envelope ?: layout.readingPages.firstOrNull()?.envelope
+  if (anchor != null) {
+    val color = Color(theme.accentColor)
+    when (theme.id) {
+      1, 7 -> drawLine(color, Offset(anchor.left, anchor.top - 18), Offset(anchor.left + if (theme.id == 7) 84 else 42, anchor.top - 18), if (theme.id == 7) 4f else 2f)
+      3 -> drawLine(color.copy(alpha = .5f), Offset(anchor.right + 16, anchor.top), Offset(anchor.right + 16, min(anchor.bottom, anchor.top + 180)), 1f)
+      4 -> drawCircle(color, 6f, Offset(anchor.left + 6, anchor.top - 20))
+      9 -> drawCircle(color, 7f, Offset(anchor.left + 7, anchor.top - 20))
+    }
+  }
+}
+
+internal fun albumInterpolateRect(from: Rect, to: Rect, progress: Float): Rect {
+  val p = (1 - cos(PI * progress.coerceIn(0f, 1f))).toFloat() / 2
+  fun mix(a: Float, b: Float) = a + (b - a) * p
+  return Rect(mix(from.left, to.left), mix(from.top, to.top), mix(from.right, to.right), mix(from.bottom, to.bottom))
+}
+
+internal fun albumPhotoBoundsAboveControls(bounds: Rect, photoBottom: Float): Rect =
+  Rect(bounds.left, bounds.top, bounds.right, min(bounds.bottom, photoBottom).coerceAtLeast(bounds.top + 1f))

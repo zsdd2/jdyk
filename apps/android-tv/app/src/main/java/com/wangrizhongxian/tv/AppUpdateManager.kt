@@ -40,7 +40,7 @@ data class TvAppUpdateInfo(
 }
 
 object AppUpdateManager {
-  private const val updatePath = "api/device/app-update/latest"
+  private const val updatePath = "device/app-update/latest"
   private const val bufferSize = 8192
   private const val installPackageAction = "android.intent.action.INSTALL_PACKAGE"
 
@@ -48,7 +48,7 @@ object AppUpdateManager {
     withContext(Dispatchers.IO) {
       runCatching {
         val request = Request.Builder()
-          .url(resolveUrl(serverUrl, updatePath))
+          .url("${normalizeApiBase(serverUrl)}/$updatePath")
           .get()
           .build()
         client.newCall(request).execute().use { response ->
@@ -191,11 +191,6 @@ object AppUpdateManager {
     if (!dir.exists()) dir.mkdirs()
     val safeVersionName = versionName.ifBlank { "latest" }.replace(Regex("[^A-Za-z0-9._-]"), "_")
     return File(dir, "wangri-tv-$safeVersionName.apk")
-  }
-
-  private fun resolveUrl(serverUrl: String, path: String): String {
-    val base = serverUrl.trim().trimEnd('/')
-    return "$base/$path"
   }
 
   private fun sha256(file: File): String {

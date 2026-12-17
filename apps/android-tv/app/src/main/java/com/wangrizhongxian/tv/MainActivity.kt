@@ -1,4 +1,4 @@
-﻿package com.wangrizhongxian.tv
+package com.wangrizhongxian.tv
 
 import android.app.Activity
 import android.content.Context
@@ -13,6 +13,7 @@ import androidx.activity.compose.setContent
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeOut
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -44,6 +45,7 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -85,6 +87,10 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.geometry.Offset
 import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
+import androidx.datastore.preferences.core.intPreferencesKey
+import androidx.datastore.preferences.core.longPreferencesKey
+import androidx.datastore.preferences.core.MutablePreferences
+import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import androidx.tv.material3.Button
@@ -94,6 +100,7 @@ import coil3.ImageLoader
 import coil3.compose.AsyncImage
 import coil3.request.ImageRequest
 import coil3.svg.SvgDecoder
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
@@ -106,9 +113,9 @@ import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
+import java.io.IOException
 
-private suspend fun FocusRequester.requestFocusWhenReady() {
-  delay(350)
+internal suspend fun FocusRequester.requestFocusWhenReady() {
   withFrameNanos { }
   runCatching { requestFocus() }
 }
@@ -124,17 +131,48 @@ private val passwordKey = stringPreferencesKey("password")
 private val deviceTokenKey = stringPreferencesKey("device_token")
 private val rememberPasswordKey = booleanPreferencesKey("remember_password")
 private val autoLoginKey = booleanPreferencesKey("auto_login")
+private val playbackModeKey = stringPreferencesKey("playback_mode")
+private val playbackThemeKey = intPreferencesKey("playback_theme")
+private val reducedMotionKey = booleanPreferencesKey("reduced_motion")
+private val playbackIntervalKey = longPreferencesKey("playback_interval_ms")
 
-private const val fallbackServerUrl = "http://192.168.10.188:3999"
+internal data class TvPlaybackPreferences(
+  val mode: AlbumPlaybackMode = AlbumPlaybackMode.Auto,
+  val themeId: Int = 0,
+  val reducedMotion: Boolean = false,
+  val intervalMillis: Long = 14_000,
+)
 
-private val accent = Color(0xFFD69A45)
-private val warmText = Color(0xFFFFF3DF)
-private val mutedText = Color(0xA6FFF3DF)
-private val softText = Color(0x73FFF3DF)
-private val panel = Color(0xCC0B1014)
-private val panelSoft = Color(0x9910181E)
-private val stroke = Color(0x2EFFF3DF)
-private val deepBg = Color(0xFF05090D)
+internal fun readPlaybackPreferences(preferences: Preferences): TvPlaybackPreferences = TvPlaybackPreferences(
+  mode = AlbumPlaybackMode.entries.firstOrNull { it.name == preferences[playbackModeKey] } ?: AlbumPlaybackMode.Auto,
+  themeId = preferences[playbackThemeKey]?.takeIf { it in 0..9 } ?: 0,
+  reducedMotion = preferences[reducedMotionKey] ?: false,
+  intervalMillis = (preferences[playbackIntervalKey] ?: 14_000L).coerceAtLeast(14_000L),
+)
+
+internal fun writePlaybackPreferences(preferences: MutablePreferences, settings: TvPlaybackPreferences) {
+  preferences[playbackModeKey] = settings.mode.name
+  preferences[playbackThemeKey] = settings.themeId.takeIf { it in 0..9 } ?: 0
+  preferences[reducedMotionKey] = settings.reducedMotion
+  preferences[playbackIntervalKey] = settings.intervalMillis.coerceAtLeast(14_000L)
+}
+
+internal fun playbackVisitAfterSavingPreferences(
+  currentVisit: Long,
+  current: TvPlaybackPreferences,
+  saved: TvPlaybackPreferences,
+): Long = if (saved == current) currentVisit else currentVisit + 1
+
+private const val fallbackServerUrl = "http://192.168.10.166:3999"
+
+internal val accent = Color(0xFFD69A45)
+internal val warmText = Color(0xFFFFF3DF)
+internal val mutedText = Color(0xA6FFF3DF)
+internal val softText = Color(0x73FFF3DF)
+internal val panel = Color(0xCC0B1014)
+internal val panelSoft = Color(0x9910181E)
+internal val stroke = Color(0x2EFFF3DF)
+internal val deepBg = Color(0xFF05090D)
 
 class MainActivity : ComponentActivity() {
   override fun onCreate(savedInstanceState: Bundle?) {
@@ -180,6 +218,10 @@ private fun TvMemoryApp() {
   }
 
   var screen by remember { mutableStateOf(TvAppScreen.Login) }
+  var helpOrigin by remember { mutableStateOf(TvAppScreen.AlbumSelection) }
+  var connection by remember { mutableStateOf<Job?>(null) }
+  var connectingFrom by remember { mutableStateOf(TvAppScreen.Login) }
+  var retryAlbumId by remember { mutableStateOf<String?>(null) }
   var serverUrl by remember { mutableStateOf(defaultServerUrl()) }
   var username by remember { mutableStateOf("admin") }
   var password by remember { mutableStateOf("admin123") }
@@ -193,17 +235,42 @@ private fun TvMemoryApp() {
   var selectedQueueIndex by remember { mutableIntStateOf(0) }
   var currentItemIndex by remember { mutableIntStateOf(0) }
   var playbackSessionSeed by remember { mutableIntStateOf(0) }
+  var visitNonce by remember { mutableLongStateOf(0L) }
+  val playbackSession = remember { AlbumPlaybackSession() }
+  val renderCache = remember { AlbumRenderCache() }
+  var playbackPreferences by remember { mutableStateOf(TvPlaybackPreferences()) }
+  var savingPlaybackPreferences by remember { mutableStateOf(false) }
+  var playbackPreferencesMessage by remember { mutableStateOf("") }
   var settingsIndex by remember { mutableIntStateOf(0) }
-  var scanProgress by remember { mutableIntStateOf(0) }
   var playbackStatusText by remember { mutableStateOf("") }
+  var playbackOffline by remember { mutableStateOf(false) }
   var showLogoutDialog by remember { mutableStateOf(false) }
   var updateUiState by remember { mutableStateOf<TvUpdateUiState>(TvUpdateUiState.Idle) }
   var updateCheckedThisSession by remember { mutableStateOf(false) }
   var pendingInstallFile by remember { mutableStateOf<File?>(null) }
 
   val activeAlbum = albums.getOrNull(selectedAlbumIndex)
-  val activePlaylist = activeAlbum?.items ?: playlistItems
+  val activePlaylist = remember(activeAlbum, playlistItems) { activeAlbum?.playbackItems() ?: playlistItems }
   val activeItem = activePlaylist.getOrNull(currentItemIndex)
+
+  fun savePlaybackPreferences(settings: TvPlaybackPreferences) {
+    if (savingPlaybackPreferences) return
+    savingPlaybackPreferences = true
+    playbackPreferencesMessage = "正在保存…"
+    scope.launch {
+      try {
+        val saved = context.settingsDataStore.edit { writePlaybackPreferences(it, settings) }
+        val savedPreferences = readPlaybackPreferences(saved)
+        visitNonce = playbackVisitAfterSavingPreferences(visitNonce, playbackPreferences, savedPreferences)
+        playbackPreferences = savedPreferences
+        playbackPreferencesMessage = "播放设置已保存"
+      } catch (_: IOException) {
+        playbackPreferencesMessage = "保存失败，请重试"
+      } finally {
+        savingPlaybackPreferences = false
+      }
+    }
+  }
 
   fun checkForAppUpdate(manual: Boolean) {
     if (serverUrl.isBlank()) {
@@ -289,6 +356,27 @@ private fun TvMemoryApp() {
   }
 
   val lifecycleOwner = LocalLifecycleOwner.current
+  var foregroundVisible by remember(lifecycleOwner) {
+    mutableStateOf(lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED))
+  }
+  DisposableEffect(lifecycleOwner, playbackSession) {
+    val observer = LifecycleEventObserver { _, event ->
+      if (event == Lifecycle.Event.ON_RESUME) foregroundVisible = true
+      if (event == Lifecycle.Event.ON_PAUSE || event == Lifecycle.Event.ON_STOP) {
+        foregroundVisible = false
+        playbackSession.suspendClock()
+      }
+    }
+    lifecycleOwner.lifecycle.addObserver(observer)
+    onDispose {
+      lifecycleOwner.lifecycle.removeObserver(observer)
+      playbackSession.suspendClock()
+    }
+  }
+  DisposableEffect(screen, playbackSession) {
+    if (screen != TvAppScreen.Player) playbackSession.suspendClock()
+    onDispose { playbackSession.suspendClock() }
+  }
   DisposableEffect(lifecycleOwner, pendingInstallFile) {
     val observer = LifecycleEventObserver { _, event ->
       if (event != Lifecycle.Event.ON_RESUME) return@LifecycleEventObserver
@@ -308,19 +396,42 @@ private fun TvMemoryApp() {
   }
 
   LaunchedEffect(screen) {
-    if (screen == TvAppScreen.ScanProgress) {
-      scanProgress = 0
-      for (value in 0..100 step 5) {
-        scanProgress = value
-        delay(140)
+    if (screen !in setOf(TvAppScreen.Player, TvAppScreen.Queue, TvAppScreen.Settings)) {
+      renderCache.clear()
+      playbackSession.clear()
+    }
+  }
+
+  fun expireDeviceSession(message: String) {
+    playbackSession.clear()
+    renderCache.clear()
+    deviceToken = ""
+    playbackOffline = false
+    albums = emptyList()
+    playlistItems = emptyList()
+    currentItemIndex = 0
+    selectedAlbumIndex = 0
+    selectedQueueIndex = 0
+    autoLoginEnabled = false
+    statusText = message
+    screen = TvAppScreen.Login
+    scope.launch {
+      context.settingsDataStore.edit { preferences ->
+        preferences.remove(deviceTokenKey)
+        preferences[autoLoginKey] = false
       }
-      screen = TvAppScreen.ScanDone
     }
   }
 
   fun reportCurrentPlayback(item: TvPlaylistItem, skipped: Boolean = false) {
+    val reportingToken = deviceToken
     scope.launch {
-      val result = reportPlayRecord(serverUrl, deviceToken, item, skipped, httpClient)
+      val result = reportPlayRecord(serverUrl, reportingToken, item, skipped, httpClient)
+      if (deviceToken != reportingToken) return@launch
+      if (isDeviceAuthorizationFailure(result.statusCode)) {
+        expireDeviceSession("设备登录已失效或已停用，请重新登录")
+        return@launch
+      }
       playbackStatusText = result.message
     }
   }
@@ -334,7 +445,9 @@ private fun TvMemoryApp() {
       return
     }
 
-    scope.launch {
+    if (connection?.isActive == true) return
+    connectingFrom = TvAppScreen.Login
+    connection = scope.launch {
       screen = TvAppScreen.Connecting
       statusText = "正在连接往日重现后台..."
       context.settingsDataStore.edit { preferences ->
@@ -372,7 +485,12 @@ private fun TvMemoryApp() {
       deviceToken = loginResult.deviceToken
 
       val albumsResult = fetchAlbums(trimmedUrl, loginResult.deviceToken, httpClient)
+      if (deviceToken != loginResult.deviceToken) return@launch
       if (!albumsResult.ok) {
+        if (isDeviceAuthorizationFailure(albumsResult.statusCode)) {
+          expireDeviceSession("设备登录已失效或已停用，请重新登录")
+          return@launch
+        }
         statusText = albumsResult.message
         playlistItems = emptyList()
         albums = emptyList()
@@ -381,19 +499,30 @@ private fun TvMemoryApp() {
       }
 
       var loadedAlbums = albumsResult.albums
+      playbackOffline = false
       albums = loadedAlbums
       playlistItems = loadedAlbums.flatMap { it.items }
       selectedAlbumIndex = firstPlayableAlbumIndex(loadedAlbums).takeIf { it >= 0 } ?: 0
       selectedQueueIndex = 0
       currentItemIndex = 0
-      statusText = "Backend connected: ${albumsResult.albums.size} albums"
+      statusText = "已连接，共 ${albumsResult.albums.size} 个相册"
       if (loadedAlbums.isEmpty()) {
         screen = TvAppScreen.EmptyAlbums
       } else {
         var selectedAlbum = loadedAlbums.getOrNull(selectedAlbumIndex)
         if (selectedAlbum != null && selectedAlbum.items.isEmpty()) {
           val detailResult = fetchAlbumDetail(trimmedUrl, loginResult.deviceToken, selectedAlbum.albumId, httpClient)
-          if (detailResult.ok && detailResult.album != null) {
+          if (deviceToken != loginResult.deviceToken) return@launch
+          if (isDeviceAuthorizationFailure(detailResult.statusCode)) {
+            expireDeviceSession("设备登录已失效或当前相册已取消授权")
+            return@launch
+          }
+          if (!detailResult.ok || detailResult.album == null) {
+            retryAlbumId = selectedAlbum.albumId
+            connectingFrom = TvAppScreen.AlbumSelection
+            screen = TvAppScreen.Disconnected
+            return@launch
+          } else {
             loadedAlbums = loadedAlbums.map { currentAlbum ->
               if (currentAlbum.albumId == detailResult.album.albumId) detailResult.album else currentAlbum
             }
@@ -406,10 +535,12 @@ private fun TvMemoryApp() {
         if (selectedAlbum == null || selectedAlbum.items.isEmpty()) {
           screen = TvAppScreen.EmptyPlaylist
         } else {
-          playbackStatusText = "Playing: ${selectedAlbum.title}"
+          playbackStatusText = ""
           playbackSessionSeed = playbackSessionSeed.nextPlaybackSessionSeed()
+          visitNonce++
+          playbackSession.clear()
+          renderCache.clear()
           screen = TvAppScreen.Player
-          reportCurrentPlayback(selectedAlbum.items.first())
         }
       }
       if (!updateCheckedThisSession) {
@@ -420,6 +551,8 @@ private fun TvMemoryApp() {
   }
 
   fun logoutToLogin() {
+    playbackSession.clear()
+    renderCache.clear()
     scope.launch {
       context.settingsDataStore.edit { preferences ->
         preferences.remove(deviceTokenKey)
@@ -442,6 +575,7 @@ private fun TvMemoryApp() {
 
   LaunchedEffect(Unit) {
     val storedSettings = context.settingsDataStore.data.first()
+    playbackPreferences = readPlaybackPreferences(storedSettings)
     serverUrl = preferredServerUrl(
       storedServerUrl = storedSettings[serverUrlKey],
       buildDefaultServerUrl = defaultServerUrl(),
@@ -457,46 +591,126 @@ private fun TvMemoryApp() {
   }
 
   LaunchedEffect(screen, deviceToken, serverUrl) {
-    if (screen != TvAppScreen.AlbumSelection || deviceToken.isBlank()) return@LaunchedEffect
+    val refreshPlayback = screen in setOf(TvAppScreen.Player, TvAppScreen.Queue, TvAppScreen.Settings)
+    if ((!refreshPlayback && screen != TvAppScreen.AlbumSelection) || deviceToken.isBlank()) return@LaunchedEffect
+    val refreshingToken = deviceToken
     while (true) {
       delay(30_000L)
-      val selectedAlbumId = albums.getOrNull(selectedAlbumIndex)?.albumId
       val albumsResult = fetchAlbums(serverUrl, deviceToken, httpClient)
+      if (deviceToken != refreshingToken) return@LaunchedEffect
       if (!albumsResult.ok) {
+        if (isDeviceAuthorizationFailure(albumsResult.statusCode)) {
+          expireDeviceSession("设备登录已失效或已停用，请重新登录")
+          return@LaunchedEffect
+        }
         statusText = albumsResult.message
+        playbackOffline = true
+        playbackStatusText = "播放服务暂时不可用，保留当前画面并自动重试"
         continue
       }
 
-      albums = albumsResult.albums
-      playlistItems = albumsResult.albums.flatMap { it.items }
-      selectedAlbumIndex = albumsResult.albums.indexOfFirst { it.albumId == selectedAlbumId }
+      // Selection can move while the list request is in flight.
+      val selectedAlbumId = albums.getOrNull(selectedAlbumIndex)?.albumId
+      var refreshedAlbums = albumsResult.albums
+      if (refreshPlayback && selectedAlbumId != null) {
+        if (refreshedAlbums.none { it.albumId == selectedAlbumId }) {
+          playbackSession.clear()
+          renderCache.clear()
+          albums = refreshedAlbums
+          playlistItems = emptyList()
+          currentItemIndex = 0
+          selectedAlbumIndex = 0
+          screen = if (refreshedAlbums.isEmpty()) TvAppScreen.EmptyAlbums else TvAppScreen.AlbumSelection
+          statusText = "当前相册已取消授权或不可播放"
+          return@LaunchedEffect
+        }
+        val detail = fetchAlbumDetail(serverUrl, deviceToken, selectedAlbumId, httpClient)
+        if (deviceToken != refreshingToken) return@LaunchedEffect
+        if (!detail.ok || detail.album == null) {
+          if (isDeviceAuthorizationFailure(detail.statusCode)) {
+            expireDeviceSession("设备登录已失效或当前相册已取消授权")
+            return@LaunchedEffect
+          }
+          if (detail.statusCode == 404) {
+            playbackSession.clear()
+            renderCache.clear()
+            playlistItems = emptyList()
+            albums = refreshedAlbums
+            selectedAlbumIndex = refreshedAlbums.indexOfFirst { it.albumId == selectedAlbumId }.coerceAtLeast(0)
+            currentItemIndex = 0
+            screen = TvAppScreen.AlbumSelection
+            return@LaunchedEffect
+          }
+          playbackOffline = true
+          playbackStatusText = "播放服务暂时不可用，保留当前画面并自动重试"
+          continue
+        }
+        val currentPhoto = albums.getOrNull(selectedAlbumIndex)?.items?.getOrNull(currentItemIndex)
+        val currentPhotoId = currentPhoto?.photoId
+        val queuedPhotoId = albums.getOrNull(selectedAlbumIndex)?.items?.getOrNull(selectedQueueIndex)?.photoId
+        val authorizedPhotoIds = detail.album.items.map { it.photoId }.toSet()
+        playbackSession.retainAuthorized(selectedAlbumId, authorizedPhotoIds)
+        val updatedPhoto = detail.album.items.firstOrNull { it.photoId == currentPhotoId }
+        if (currentPhoto != null && (updatedPhoto == null || currentPhoto.posterCopy != updatedPhoto.posterCopy ||
+            (playbackPreferences.mode == AlbumPlaybackMode.Auto && currentPhoto.posterChanged(updatedPhoto)))) {
+          val wasPaused = renderCache.paused
+          playbackSession.clear()
+          renderCache.clear()
+          renderCache.paused = wasPaused
+          visitNonce++
+        }
+        refreshedAlbums = refreshedAlbums.map { if (it.albumId == selectedAlbumId) detail.album else it }
+        currentItemIndex = refreshedPhotoIndex(detail.album.items, currentPhotoId)
+        selectedQueueIndex = if (screen == TvAppScreen.Queue) refreshedPhotoIndex(detail.album.items, queuedPhotoId) else currentItemIndex
+        if (detail.album.items.isEmpty()) screen = TvAppScreen.EmptyPlaylist
+        playbackStatusText = "播放列表已更新"
+      }
+      playbackOffline = false
+      albums = refreshedAlbums
+      playlistItems = refreshedAlbums.flatMap { it.items }
+      selectedAlbumIndex = refreshedAlbums.indexOfFirst { it.albumId == selectedAlbumId }
         .takeIf { it >= 0 }
-        ?: selectedAlbumIndex.coerceAtMost((albumsResult.albums.size - 1).coerceAtLeast(0))
-      statusText = "Album list refreshed: ${albumsResult.albums.size} albums"
+        ?: selectedAlbumIndex.coerceAtMost((refreshedAlbums.size - 1).coerceAtLeast(0))
+      if (!refreshPlayback && refreshedAlbums.isEmpty()) screen = TvAppScreen.EmptyAlbums
+      statusText = "已刷新，共 ${refreshedAlbums.size} 个相册"
     }
   }
 
   fun loadSavedTokenPlaylist() {
     if (deviceToken.isBlank()) {
-      statusText = "Connect to backend first"
+      statusText = "请先登录"
+      screen = TvAppScreen.Login
       return
     }
 
-    scope.launch {
+    if (connection?.isActive == true) return
+    val loadingToken = deviceToken
+    val selectedId = activeAlbum?.albumId
+    connectingFrom = if (albums.isEmpty()) TvAppScreen.EmptyAlbums else TvAppScreen.AlbumSelection
+    retryAlbumId = null
+    playbackSession.clear()
+    renderCache.clear()
+    connection = scope.launch {
       screen = TvAppScreen.Connecting
-      val albumsResult = fetchAlbums(serverUrl, deviceToken, httpClient)
+      val albumsResult = fetchAlbums(serverUrl, loadingToken, httpClient)
+      if (deviceToken != loadingToken) return@launch
       if (!albumsResult.ok) {
+        if (isDeviceAuthorizationFailure(albumsResult.statusCode)) {
+          expireDeviceSession("设备登录已失效或已停用，请重新登录")
+          return@launch
+        }
         statusText = albumsResult.message
         screen = TvAppScreen.Disconnected
         return@launch
       }
 
       albums = albumsResult.albums
+      playbackOffline = false
       playlistItems = albumsResult.albums.flatMap { it.items }
-      selectedAlbumIndex = 0
+      selectedAlbumIndex = albums.indexOfFirst { it.albumId == selectedId }.coerceAtLeast(0)
       selectedQueueIndex = 0
       currentItemIndex = 0
-      statusText = "Backend connected: ${albumsResult.albums.size} albums"
+      statusText = "已刷新，共 ${albumsResult.albums.size} 个相册"
       screen = if (albumsResult.albums.isEmpty()) TvAppScreen.EmptyAlbums else TvAppScreen.AlbumSelection
       if (!updateCheckedThisSession) {
         updateCheckedThisSession = true
@@ -506,23 +720,34 @@ private fun TvMemoryApp() {
   }
 
   fun openAlbumDetail(index: Int) {
+    if (connection?.isActive == true) return
     val album = albums.getOrNull(index) ?: return
+    playbackSession.clear()
+    renderCache.clear()
     selectedAlbumIndex = index
     selectedQueueIndex = 0
     currentItemIndex = 0
 
     if (album.items.isNotEmpty()) {
-      playbackStatusText = "Playing: ${album.title}"
+      playbackStatusText = ""
       playbackSessionSeed = playbackSessionSeed.nextPlaybackSessionSeed()
+      visitNonce++
       screen = TvAppScreen.Player
-      reportCurrentPlayback(album.items.first())
       return
     }
 
-    scope.launch {
+    val loadingToken = deviceToken
+    retryAlbumId = album.albumId
+    connectingFrom = TvAppScreen.AlbumSelection
+    connection = scope.launch {
       screen = TvAppScreen.Connecting
-      val detailResult = fetchAlbumDetail(serverUrl, deviceToken, album.albumId, httpClient)
+      val detailResult = fetchAlbumDetail(serverUrl, loadingToken, album.albumId, httpClient)
+      if (deviceToken != loadingToken) return@launch
       if (!detailResult.ok || detailResult.album == null) {
+        if (isDeviceAuthorizationFailure(detailResult.statusCode)) {
+          expireDeviceSession("设备登录已失效或当前相册已取消授权")
+          return@launch
+        }
         statusText = detailResult.message
         screen = TvAppScreen.Disconnected
         return@launch
@@ -532,45 +757,31 @@ private fun TvMemoryApp() {
         if (currentAlbum.albumId == detailResult.album.albumId) detailResult.album else currentAlbum
       }
       playlistItems = albums.flatMap { it.items }
-      statusText = "Album loaded: ${detailResult.album.title}, ${detailResult.album.items.size} photos"
+      playbackOffline = false
+      statusText = "已载入 ${detailResult.album.title}"
       if (detailResult.album.items.isEmpty()) {
         screen = TvAppScreen.EmptyPlaylist
       } else {
-        playbackStatusText = "Playing: ${detailResult.album.title}"
+        playbackStatusText = ""
         playbackSessionSeed = playbackSessionSeed.nextPlaybackSessionSeed()
+        visitNonce++
         screen = TvAppScreen.Player
-        reportCurrentPlayback(detailResult.album.items.first())
       }
     }
   }
 
-  fun startActiveAlbum() {
-    val album = activeAlbum ?: return
-    if (album.items.isEmpty()) {
-      screen = TvAppScreen.EmptyPlaylist
-      return
-    }
-
-    currentItemIndex = 0
-    selectedQueueIndex = 0
-    playbackStatusText = "Playing: ${album.title}"
-    playbackSessionSeed = playbackSessionSeed.nextPlaybackSessionSeed()
-    screen = TvAppScreen.Player
-    reportCurrentPlayback(album.items.first())
-  }
-
   fun showNextItem(skipped: Boolean) {
-    if (activePlaylist.isEmpty()) return
+    if (activePlaylist.isEmpty() || (!skipped && playbackOffline)) return
     currentItemIndex = (currentItemIndex + 1) % activePlaylist.size
+    visitNonce++
     selectedQueueIndex = currentItemIndex
-    reportCurrentPlayback(activePlaylist[currentItemIndex], skipped)
   }
 
   fun showPreviousItem() {
     if (activePlaylist.isEmpty()) return
     currentItemIndex = if (currentItemIndex == 0) activePlaylist.lastIndex else currentItemIndex - 1
+    visitNonce++
     selectedQueueIndex = currentItemIndex
-    reportCurrentPlayback(activePlaylist[currentItemIndex], skipped = true)
   }
 
   fun openQueueAtCurrent() {
@@ -578,22 +789,26 @@ private fun TvMemoryApp() {
     screen = TvAppScreen.Queue
   }
 
+  fun leaveConnection() {
+    connection?.cancel()
+    connection = null
+    screen = connectingFrom
+    if (screen == TvAppScreen.Login) statusText = "已取消连接"
+  }
+
   BackHandler(enabled = screen != TvAppScreen.Login) {
     screen = when (screen) {
-      TvAppScreen.AlbumDetail -> TvAppScreen.AlbumSelection
       TvAppScreen.AlbumSelection -> {
         (context as? Activity)?.finish()
         TvAppScreen.AlbumSelection
       }
-      TvAppScreen.Connecting -> TvAppScreen.Login
-      TvAppScreen.Disconnected -> TvAppScreen.Login
+      TvAppScreen.Connecting -> { leaveConnection(); screen }
+      TvAppScreen.Disconnected -> connectingFrom
       TvAppScreen.EmptyAlbums -> TvAppScreen.Login
       TvAppScreen.EmptyPlaylist -> TvAppScreen.AlbumSelection
-      TvAppScreen.Help -> if (albums.isEmpty()) TvAppScreen.Login else TvAppScreen.AlbumSelection
+      TvAppScreen.Help -> helpOrigin
       TvAppScreen.Player -> TvAppScreen.AlbumSelection
       TvAppScreen.Queue -> TvAppScreen.Player
-      TvAppScreen.ScanDone -> TvAppScreen.AlbumSelection
-      TvAppScreen.ScanProgress -> TvAppScreen.AlbumSelection
       TvAppScreen.Settings -> TvAppScreen.Player
       TvAppScreen.SystemInfo -> if (albums.isEmpty()) TvAppScreen.Login else TvAppScreen.AlbumSelection
       TvAppScreen.Login -> TvAppScreen.Login
@@ -622,13 +837,14 @@ private fun TvMemoryApp() {
       username = username,
     )
 
-    TvAppScreen.Connecting -> TvConnectingScreen(serverUrl = serverUrl)
+    TvAppScreen.Connecting -> TvConnectingScreen(serverUrl = serverUrl, onBack = ::leaveConnection)
 
     TvAppScreen.AlbumSelection -> TvAlbumSelectionScreen(
       albums = albums,
       imageLoader = imageLoader,
-      onBack = { (context as? Activity)?.finish() },
-      onHelp = { screen = TvAppScreen.Help },
+      onRefresh = ::loadSavedTokenPlaylist,
+      offline = playbackOffline,
+      onHelp = { helpOrigin = screen; screen = TvAppScreen.Help },
       onLogout = { showLogoutDialog = true },
       onOpenSystem = { screen = TvAppScreen.SystemInfo },
       onSelectAlbum = ::openAlbumDetail,
@@ -636,25 +852,9 @@ private fun TvMemoryApp() {
       setSelectedIndex = { selectedAlbumIndex = it },
     )
 
-    TvAppScreen.AlbumDetail -> activeAlbum?.let { album ->
-      TvAlbumDetailScreen(
-        album = album,
-        imageLoader = imageLoader,
-        onBack = { screen = TvAppScreen.AlbumSelection },
-        onOpenSettings = {
-          settingsIndex = 0
-          screen = TvAppScreen.Settings
-        },
-        onStart = ::startActiveAlbum,
-      )
-    } ?: TvEmptyAlbumScreen(
-      copy = emptyStateCopy(TvEmptyStateKind.Playlist),
-      onBack = { screen = TvAppScreen.AlbumSelection },
-      onRetry = ::loadSavedTokenPlaylist,
-    )
-
     TvAppScreen.Player -> activeItem?.let { item ->
       TvPhotoPlayerScreen(
+        autoplayEnabled = !playbackOffline,
         currentIndex = currentItemIndex,
         imageLoader = imageLoader,
         item = item,
@@ -668,12 +868,23 @@ private fun TvMemoryApp() {
           settingsIndex = 0
           screen = TvAppScreen.Settings
         },
+        onSelectPlaybackMode = { mode -> savePlaybackPreferences(playbackPreferences.copy(mode = mode)) },
         onPrevious = ::showPreviousItem,
+        onPhotoReady = { readyItem -> reportCurrentPlayback(readyItem) },
+        playbackSession = playbackSession,
+        renderCache = renderCache,
         playbackSessionSeed = playbackSessionSeed,
+        visitNonce = visitNonce,
+        playbackPreferences = playbackPreferences,
+        savingPlaybackPreferences = savingPlaybackPreferences,
+        playbackPreferencesMessage = playbackPreferencesMessage,
+        foregroundVisible = foregroundVisible,
         playbackStatusText = playbackStatusText,
       )
-    } ?: TvEmptyAlbumScreen(
-      copy = emptyStateCopy(TvEmptyStateKind.Playlist),
+    } ?: TvRecoveryScreen(
+      title = emptyStateCopy(TvEmptyStateKind.Playlist).title,
+      detail = emptyStateCopy(TvEmptyStateKind.Playlist).description,
+      backLabel = "返回相册",
       onBack = { screen = TvAppScreen.AlbumSelection },
       onRetry = ::loadSavedTokenPlaylist,
     )
@@ -683,7 +894,11 @@ private fun TvMemoryApp() {
       imageLoader = imageLoader,
       onBack = { screen = TvAppScreen.Player },
       onCheckUpdate = { checkForAppUpdate(manual = true) },
-      onOpenScan = { screen = TvAppScreen.ScanProgress },
+      onOpenScan = ::loadSavedTokenPlaylist,
+      preferences = playbackPreferences,
+      onSave = ::savePlaybackPreferences,
+      saving = savingPlaybackPreferences,
+      saveMessage = playbackPreferencesMessage,
       selectedIndex = settingsIndex,
       setSelectedIndex = { settingsIndex = it },
     )
@@ -691,48 +906,54 @@ private fun TvMemoryApp() {
     TvAppScreen.Queue -> TvQueueScreen(
       imageLoader = imageLoader,
       items = activePlaylist,
+      playingIndex = currentItemIndex,
       onBack = { screen = TvAppScreen.Player },
-      onConfirm = {
-        currentItemIndex = selectedQueueIndex
-        reportCurrentPlayback(activePlaylist[currentItemIndex], skipped = true)
-        screen = TvAppScreen.Player
+      onConfirm = { index ->
+        if (index in activePlaylist.indices) {
+          currentItemIndex = index
+          selectedQueueIndex = index
+          visitNonce++
+          screen = TvAppScreen.Player
+        }
       },
       selectedIndex = selectedQueueIndex,
       setSelectedIndex = { selectedQueueIndex = it },
     )
 
     TvAppScreen.SystemInfo -> TvSystemInfoScreen(
-      deviceToken = deviceToken,
+      onCheckUpdate = { checkForAppUpdate(manual = true) },
       onBack = { screen = if (albums.isEmpty()) TvAppScreen.Login else TvAppScreen.AlbumSelection },
-      onHelp = { screen = TvAppScreen.Help },
+      onHelp = { helpOrigin = screen; screen = TvAppScreen.Help },
       serverUrl = serverUrl,
     )
 
-    TvAppScreen.ScanProgress -> TvScanProgressScreen(progress = scanProgress)
-
-    TvAppScreen.ScanDone -> TvScanDoneScreen(
-      count = playlistItems.size,
-      onConfirm = { screen = TvAppScreen.AlbumSelection },
-    )
-
-    TvAppScreen.Disconnected -> TvDisconnectedScreen(
-      detail = statusText,
-      onBack = { screen = TvAppScreen.Login },
-      onRetry = { connectAndLoad() },
+    TvAppScreen.Disconnected -> TvRecoveryScreen(
+      title = if (retryAlbumId == null) "未能刷新相册" else "未能打开相册",
+      detail = "请检查电视与后台的网络连接，恢复后再试。",
+      backLabel = if (albums.isEmpty()) "返回" else "返回相册",
+      onBack = { screen = connectingFrom },
+      onRetry = {
+        val retryIndex = albums.indexOfFirst { it.albumId == retryAlbumId }
+        if (retryIndex >= 0) openAlbumDetail(retryIndex) else loadSavedTokenPlaylist()
+      },
     )
 
     TvAppScreen.Help -> TvHelpScreen(
-      onBack = { screen = if (albums.isEmpty()) TvAppScreen.Login else TvAppScreen.AlbumSelection },
+      onBack = { screen = helpOrigin },
     )
 
-    TvAppScreen.EmptyAlbums -> TvEmptyAlbumScreen(
-      copy = emptyStateCopy(TvEmptyStateKind.Albums),
+    TvAppScreen.EmptyAlbums -> TvRecoveryScreen(
+      title = emptyStateCopy(TvEmptyStateKind.Albums).title,
+      detail = emptyStateCopy(TvEmptyStateKind.Albums).description,
+      backLabel = "返回登录",
       onBack = { screen = TvAppScreen.Login },
       onRetry = ::loadSavedTokenPlaylist,
     )
 
-    TvAppScreen.EmptyPlaylist -> TvEmptyAlbumScreen(
-      copy = emptyStateCopy(TvEmptyStateKind.Playlist),
+    TvAppScreen.EmptyPlaylist -> TvRecoveryScreen(
+      title = emptyStateCopy(TvEmptyStateKind.Playlist).title,
+      detail = emptyStateCopy(TvEmptyStateKind.Playlist).description,
+      backLabel = "返回相册",
       onBack = { screen = TvAppScreen.AlbumSelection },
       onRetry = { openAlbumDetail(selectedAlbumIndex) },
     )
@@ -771,229 +992,175 @@ private fun TvUpdateDialog(
   onInstall: (File) -> Unit,
   state: TvUpdateUiState,
 ) {
-  val focusRequester = remember { FocusRequester() }
-  var selectedIndex by remember(state) { mutableIntStateOf(0) }
-
-  LaunchedEffect(state) {
-    focusRequester.requestFocusWhenReady()
-  }
-
-  Box(
-    modifier = Modifier
-      .fillMaxSize()
-      .background(Color.Black.copy(alpha = 0.64f))
-      .focusRequester(focusRequester)
-      .onPreviewKeyEvent { event ->
-        if (event.type != KeyEventType.KeyUp) return@onPreviewKeyEvent false
-        when (state) {
-          is TvUpdateUiState.Checking, is TvUpdateUiState.Downloading -> {
-            event.key == Key.Back
-          }
-          is TvUpdateUiState.Error -> {
-            if (event.key == Key.DirectionCenter || event.key == Key.Enter || event.key == Key.Back) {
-              onDismissError()
-              true
-            } else {
-              false
-            }
-          }
-          is TvUpdateUiState.Available -> when (event.key) {
-            Key.DirectionLeft, Key.DirectionRight -> {
-              selectedIndex = 1 - selectedIndex
-              true
-            }
-            Key.DirectionCenter, Key.Enter -> {
-              if (selectedIndex == 0) onDownload(state.info) else onCancel()
-              true
-            }
-            Key.Back -> {
-              onCancel()
-              true
-            }
-            else -> false
-          }
-          TvUpdateUiState.Idle -> false
-          is TvUpdateUiState.ReadyToInstall -> when (event.key) {
-            Key.DirectionLeft, Key.DirectionRight -> {
-              selectedIndex = 1 - selectedIndex
-              true
-            }
-            Key.DirectionCenter, Key.Enter -> {
-              if (selectedIndex == 0) onInstall(state.file) else onCancel()
-              true
-            }
-            Key.Back -> {
-              onCancel()
-              true
-            }
-            else -> false
-          }
-        }
+  when (state) {
+    TvUpdateUiState.Idle -> Unit
+    is TvUpdateUiState.Checking -> TvActionDialog(title = "正在检查更新") {
+      BasicText("正在连接更新服务…", style = TextStyle(color = mutedText, fontSize = 16.sp))
+    }
+    is TvUpdateUiState.Available -> TvActionDialog(
+      title = if (state.info.forceUpdate) "需要更新才能继续使用" else "发现新版本",
+      onBack = onCancel,
+      firstAction = TvDialogAction("立即更新") { onDownload(state.info) },
+      secondAction = if (state.info.forceUpdate) {
+        TvDialogAction("退出应用", danger = true, onClick = onCancel)
+      } else {
+        TvDialogAction("稍后再说", onClick = onCancel)
+      },
+    ) {
+      UpdateHeader(state.info)
+      if (state.info.forceUpdate) {
+        BasicText("按返回键将退出应用", style = TextStyle(color = accent, fontSize = 15.sp))
       }
-      .focusable(),
-    contentAlignment = Alignment.Center,
-  ) {
-    TvPanel(modifier = Modifier.width(520.dp)) {
-      when (state) {
-        is TvUpdateUiState.Checking -> {
-          BasicText(text = "正在检查更新", style = TextStyle(color = accent, fontSize = 24.sp, fontWeight = FontWeight.SemiBold))
-          Spacer(modifier = Modifier.height(12.dp))
-          BasicText(text = "正在连接后台更新源...", style = TextStyle(color = mutedText, fontSize = 16.sp))
-        }
-        is TvUpdateUiState.Available -> {
-          UpdateHeader("发现新版本", state.info)
-          Spacer(modifier = Modifier.height(22.dp))
-          Row(horizontalArrangement = Arrangement.spacedBy(18.dp)) {
-            DialogActionButton(focused = selectedIndex == 0, onClick = { onDownload(state.info) }, text = "立即更新")
-            DialogActionButton(
-              focused = selectedIndex == 1,
-              onClick = onCancel,
-              text = if (state.info.forceUpdate) "退出应用" else "稍后再说",
-              danger = state.info.forceUpdate,
-            )
-          }
-        }
-        is TvUpdateUiState.Downloading -> {
-          UpdateHeader("正在下载更新", state.info)
-          Spacer(modifier = Modifier.height(20.dp))
-          ProgressBar(state.progress)
-          Spacer(modifier = Modifier.height(10.dp))
-          BasicText(text = "${state.progress.coerceIn(0, 100)}%", style = TextStyle(color = accent, fontSize = 18.sp, fontWeight = FontWeight.SemiBold))
-        }
-        is TvUpdateUiState.ReadyToInstall -> {
-          UpdateHeader("更新包已下载", state.info)
-          Spacer(modifier = Modifier.height(22.dp))
-          Row(horizontalArrangement = Arrangement.spacedBy(18.dp)) {
-            DialogActionButton(focused = selectedIndex == 0, onClick = { onInstall(state.file) }, text = "立即安装")
-            DialogActionButton(focused = selectedIndex == 1, onClick = onCancel, text = "稍后安装")
-          }
-        }
-        is TvUpdateUiState.Error -> {
-          BasicText(text = "更新提示", style = TextStyle(color = accent, fontSize = 24.sp, fontWeight = FontWeight.SemiBold))
-          Spacer(modifier = Modifier.height(12.dp))
-          BasicText(text = state.message, style = TextStyle(color = mutedText, fontSize = 16.sp))
-          Spacer(modifier = Modifier.height(22.dp))
-          DialogActionButton(focused = true, onClick = onDismissError, text = "知道了")
-        }
-        TvUpdateUiState.Idle -> Unit
+      if (state.info.releaseNotes.isNotBlank()) {
+        BasicText(state.info.releaseNotes, style = TextStyle(color = warmText, fontSize = 16.sp, lineHeight = 24.sp))
       }
+    }
+    is TvUpdateUiState.Downloading -> TvActionDialog(title = "正在下载更新") {
+      UpdateHeader(state.info)
+      ProgressBar(state.progress)
+      BasicText(
+        "${state.progress.coerceIn(0, 100)}%  ·  下载完成后可选择安装",
+        style = TextStyle(color = accent, fontSize = 16.sp, fontWeight = FontWeight.SemiBold),
+      )
+    }
+    is TvUpdateUiState.ReadyToInstall -> TvActionDialog(
+      title = "更新包已下载",
+      onBack = onCancel,
+      firstAction = TvDialogAction("立即安装") { onInstall(state.file) },
+      secondAction = TvDialogAction("稍后安装", onClick = onCancel),
+    ) {
+      UpdateHeader(state.info)
+      BasicText("选择立即安装后，请按系统提示完成安装。", style = TextStyle(color = mutedText, fontSize = 16.sp))
+    }
+    is TvUpdateUiState.Error -> TvActionDialog(
+      title = "更新提示",
+      onBack = onDismissError,
+      firstAction = TvDialogAction("知道了", onClick = onDismissError),
+    ) {
+      BasicText(state.message.ifBlank { "更新失败，请稍后重试" }, style = TextStyle(color = warmText, fontSize = 16.sp))
     }
   }
 }
 
 @Composable
-private fun UpdateHeader(title: String, info: TvAppUpdateInfo) {
-  BasicText(text = title, style = TextStyle(color = accent, fontSize = 24.sp, fontWeight = FontWeight.SemiBold))
-  Spacer(modifier = Modifier.height(12.dp))
-  InfoRow("新版本", "v${info.versionName.ifBlank { info.versionCode.toString() }}")
-  InfoRow("当前版本", "v${BuildConfig.VERSION_NAME}")
-  if (info.publishedAt.isNotBlank()) InfoRow("发布时间", info.publishedAt.take(10))
-  if (info.releaseNotes.isNotBlank()) {
-    Spacer(modifier = Modifier.height(12.dp))
-    BasicText(text = info.releaseNotes, style = TextStyle(color = mutedText, fontSize = 15.sp))
-  }
+private fun UpdateHeader(info: TvAppUpdateInfo) {
+  val version = info.versionName.ifBlank { info.versionCode.toString() }
+  val published = if (info.publishedAt.isBlank()) "" else "  ·  ${info.publishedAt.take(10)} 发布"
+  BasicText(
+    "当前 v${BuildConfig.VERSION_NAME}  →  新版 v$version$published",
+    style = TextStyle(color = mutedText, fontSize = 15.sp, lineHeight = 22.sp),
+  )
 }
 
 @Composable
 private fun TvLogoutDialog(onCancel: () -> Unit, onConfirm: () -> Unit) {
-  val focusRequester = remember { FocusRequester() }
-  var selectedIndex by remember { mutableIntStateOf(0) }
-
-  LaunchedEffect(Unit) {
-    focusRequester.requestFocusWhenReady()
-  }
-
-  Box(
-    modifier = Modifier
-      .fillMaxSize()
-      .background(Color.Black.copy(alpha = 0.58f))
-      .focusRequester(focusRequester)
-      .onPreviewKeyEvent { event ->
-        if (event.type != KeyEventType.KeyUp) return@onPreviewKeyEvent false
-        when (event.key) {
-          Key.DirectionLeft, Key.DirectionRight -> {
-            selectedIndex = 1 - selectedIndex
-            true
-          }
-          Key.DirectionCenter, Key.Enter -> {
-            if (selectedIndex == 0) onCancel() else onConfirm()
-            true
-          }
-          Key.Back -> {
-            onCancel()
-            true
-          }
-          else -> false
-        }
-      }
-      .focusable(),
-    contentAlignment = Alignment.Center,
+  TvActionDialog(
+    title = "退出登录？",
+    onBack = onCancel,
+    firstAction = TvDialogAction("取消", onClick = onCancel),
+    secondAction = TvDialogAction("退出登录", danger = true, onClick = onConfirm),
   ) {
-    Column(
-      modifier = Modifier
-        .width(420.dp)
-        .background(Color(0xF20B1014), RoundedCornerShape(18.dp))
-        .border(1.dp, Color.White.copy(alpha = 0.18f), RoundedCornerShape(18.dp))
-        .padding(horizontal = 34.dp, vertical = 30.dp),
-      horizontalAlignment = Alignment.CenterHorizontally,
+    BasicText(
+      "这台电视将清除已保存的密码并关闭自动登录，下次需要重新输入密码。",
+      style = TextStyle(color = warmText, fontSize = 16.sp, lineHeight = 24.sp),
+    )
+  }
+}
+
+private data class TvDialogAction(
+  val text: String,
+  val danger: Boolean = false,
+  val onClick: () -> Unit,
+)
+
+@Composable
+private fun TvActionDialog(
+  title: String,
+  onBack: (() -> Unit)? = null,
+  firstAction: TvDialogAction? = null,
+  secondAction: TvDialogAction? = null,
+  content: @Composable ColumnScope.() -> Unit,
+) {
+  androidx.compose.ui.window.Dialog(
+    onDismissRequest = { onBack?.invoke() },
+    properties = androidx.compose.ui.window.DialogProperties(
+      usePlatformDefaultWidth = false,
+      dismissOnClickOutside = false,
+      dismissOnBackPress = onBack != null,
+    ),
+  ) {
+    val initialFocus = remember { FocusRequester() }
+    val scroll = androidx.compose.foundation.rememberScrollState()
+    val scope = rememberCoroutineScope()
+    val step = with(androidx.compose.ui.platform.LocalDensity.current) { 72.dp.roundToPx() }
+    LaunchedEffect(firstAction?.text) {
+      if (firstAction != null) initialFocus.requestFocus()
+    }
+    Box(
+      modifier = Modifier.fillMaxSize().padding(horizontal = 24.dp, vertical = 16.dp),
+      contentAlignment = Alignment.Center,
     ) {
-      BasicText(
-        text = "退出登录",
-        style = TextStyle(color = warmText, fontSize = 27.sp, fontWeight = FontWeight.SemiBold),
-      )
-      Spacer(modifier = Modifier.height(14.dp))
-      BasicText(
-        text = "将清除当前设备登录状态和保存的密码，下次需要重新登录。",
-        style = TextStyle(color = mutedText, fontSize = 16.sp),
-      )
-      Spacer(modifier = Modifier.height(28.dp))
-      Row(horizontalArrangement = Arrangement.spacedBy(18.dp)) {
-        DialogActionButton(
-          focused = selectedIndex == 0,
-          onClick = onCancel,
-          text = "取消",
+      Column(
+        modifier = Modifier
+          .width(470.dp)
+          .background(Color(0xF50B1014), RoundedCornerShape(18.dp))
+          .border(1.dp, Color.White.copy(alpha = 0.2f), RoundedCornerShape(18.dp))
+          .padding(24.dp)
+          .onPreviewKeyEvent { event ->
+            val direction = when (event.key) {
+              Key.DirectionUp -> -1
+              Key.DirectionDown -> 1
+              else -> return@onPreviewKeyEvent false
+            }
+            if (shouldHandleTvFocusMove(event.type)) {
+              scope.launch { scroll.scrollTo(scroll.value + direction * step) }
+            }
+            true
+          },
+        verticalArrangement = Arrangement.spacedBy(14.dp),
+      ) {
+        BasicText(title, style = TextStyle(color = warmText, fontSize = 24.sp, fontWeight = FontWeight.SemiBold))
+        Column(
+          modifier = Modifier.weight(1f, fill = false).fillMaxWidth().verticalScroll(scroll),
+          verticalArrangement = Arrangement.spacedBy(12.dp),
+          content = content,
         )
-        DialogActionButton(
-          focused = selectedIndex == 1,
-          onClick = onConfirm,
-          text = "退出登录",
-          danger = true,
-        )
+        if (firstAction != null) {
+          if (scroll.canScrollForward || scroll.canScrollBackward) {
+            BasicText("按上下键阅读全部内容", style = TextStyle(color = mutedText, fontSize = 14.sp))
+          }
+          Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+            DialogActionButton(firstAction, Modifier.weight(1f).focusRequester(initialFocus))
+            if (secondAction != null) DialogActionButton(secondAction, Modifier.weight(1f))
+          }
+        }
       }
     }
   }
 }
 
 @Composable
-private fun DialogActionButton(
-  focused: Boolean,
-  onClick: () -> Unit,
-  text: String,
-  danger: Boolean = false,
-) {
+private fun DialogActionButton(action: TvDialogAction, modifier: Modifier) {
+  var focused by remember { mutableStateOf(false) }
+  val tint = if (action.danger) Color(0xFFFF8E87) else accent
   Box(
-    modifier = Modifier
-      .width(132.dp)
-      .height(42.dp)
-      .clickable { onClick() }
-      .background(
-        when {
-          danger && focused -> Color(0xFFE25555)
-          focused -> accent
-          else -> Color.White.copy(alpha = 0.08f)
-        },
-        RoundedCornerShape(10.dp),
-      )
-      .border(1.dp, if (focused) Color.White.copy(alpha = 0.65f) else Color.White.copy(alpha = 0.12f), RoundedCornerShape(10.dp)),
+    modifier = modifier
+      .height(46.dp)
+      .onFocusChanged { focused = it.isFocused }
+      .background(if (focused) tint else tint.copy(alpha = 0.10f), RoundedCornerShape(10.dp))
+      .border(if (focused) 2.dp else 1.dp, if (focused) Color.White else tint.copy(alpha = 0.35f), RoundedCornerShape(10.dp))
+      .clickable(onClick = action.onClick),
     contentAlignment = Alignment.Center,
   ) {
     BasicText(
-      text = text,
+      text = action.text,
       style = TextStyle(
-        color = if (focused) Color(0xFF160F08) else warmText,
-        fontSize = 16.sp,
+        color = if (focused) Color(0xFF160F08) else if (action.danger) tint else warmText,
+        fontSize = 17.sp,
         fontWeight = FontWeight.SemiBold,
       ),
+      maxLines = 1,
+      overflow = TextOverflow.Ellipsis,
     )
   }
 }
@@ -1017,367 +1184,264 @@ private fun TvBackendLoginScreen(
   val serverFocus = remember { FocusRequester() }
   val usernameFocus = remember { FocusRequester() }
   val passwordFocus = remember { FocusRequester() }
+  val visibilityFocus = remember { FocusRequester() }
   val connectFocus = remember { FocusRequester() }
   val rememberFocus = remember { FocusRequester() }
   val autoLoginFocus = remember { FocusRequester() }
-  var useHttps by remember(serverUrl) { mutableStateOf(serverUrl.trim().startsWith("https://")) }
+  val address = serverUrl.trim()
+  val useHttps = address.startsWith("https://", ignoreCase = true)
+  val hostPort = if (useHttps || address.startsWith("http://", ignoreCase = true)) address.substringAfter("://") else address
   var passwordVisible by remember { mutableStateOf(false) }
-  var hostPort by remember(serverUrl) {
-    mutableStateOf(serverUrl.removePrefix("https://").removePrefix("http://").trimEnd('/'))
+  var validationError by remember(serverUrl, username, password) { mutableStateOf("") }
+  var edited by remember(statusText) { mutableStateOf(false) }
+  val loginError = when {
+    edited || statusText.isBlank() || statusText == "系统已就绪，等待登录" -> ""
+    statusText.startsWith("已退出登录") || statusText == "已取消连接" -> ""
+    statusText.startsWith("已连接") || statusText.startsWith("已刷新") || statusText.startsWith("已载入") -> ""
+    statusText == "Login failed: 401" -> "账号或密码错误，请重新输入"
+    statusText == "Login failed: 403" -> "设备未获授权，请联系管理员"
+    statusText.startsWith("Login failed:") -> "登录失败，请稍后重试（${statusText.substringAfterLast(' ')}）"
+    statusText.startsWith("Login error:") -> "无法连接后台，请检查地址、协议和网络"
+    statusText == "Backend did not return device token" -> "登录失败，请检查后台服务"
+    statusText.startsWith("Album list fetch") -> "无法获取相册，请检查网络后重试"
+    else -> statusText
   }
-
-  fun updateServerUrl(nextHttps: Boolean = useHttps, nextHostPort: String = hostPort) {
-    useHttps = nextHttps
-    hostPort = nextHostPort
-    onServerUrlChange("${if (nextHttps) "https" else "http"}://${nextHostPort.trim()}")
+  val error = validationError.ifBlank { loginError }
+  fun submit() {
+    passwordVisible = false
+    when {
+      hostPort.trim('/', ' ').isBlank() -> {
+        validationError = "请输入后台地址"
+        serverFocus.requestFocus()
+      }
+      username.isBlank() -> {
+        validationError = "请输入账号"
+        usernameFocus.requestFocus()
+      }
+      password.isBlank() -> {
+        validationError = "请输入密码"
+        passwordFocus.requestFocus()
+      }
+      else -> onConnect()
+    }
   }
 
   LaunchedEffect(Unit) {
-    serverFocus.requestFocusWhenReady()
+    when {
+      statusText.startsWith("已退出登录") || statusText == "Login failed: 401" -> passwordFocus
+      else -> serverFocus
+    }.requestFocusWhenReady()
   }
 
   TvShell {
     LoginMemoryBackdrop()
     BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
-      val wide = maxWidth.value / maxHeight.value >= 1.58f
-      val screenHeight = maxHeight
-      val horizontalPadding = if (wide) maxWidth * 0.07f else maxWidth * 0.08f
-      val cardWidth = if (wide) maxWidth * 0.405f else maxWidth * 0.50f
-      val brandWidth = if (wide) maxWidth * 0.35f else maxWidth * 0.34f
+      val compact = maxHeight < 490.dp
+      val showBrand = maxWidth >= 680.dp
+      val spacious = maxWidth >= 900.dp
+      val logoSize = (maxHeight * 0.23f).coerceAtMost(142.dp)
+      val brandSpacing = maxWidth * 0.04f
+      val cardWidth = if (showBrand) (maxWidth * 0.46f).coerceIn(368.dp, 500.dp) else 420.dp
+      val gap = if (compact) 7.dp else 12.dp
+      val fieldHeight = if (compact) 38.dp else 44.dp
+      val labelStyle = TextStyle(color = Color(0xFFE9E8F7), fontSize = 15.sp, fontWeight = FontWeight.Medium)
       Row(
         modifier = Modifier
           .fillMaxSize()
-          .padding(horizontal = horizontalPadding, vertical = if (wide) maxHeight * 0.048f else maxHeight * 0.085f),
-        horizontalArrangement = Arrangement.spacedBy(if (wide) maxWidth * 0.065f else maxWidth * 0.045f),
+          .padding(horizontal = maxWidth * 0.055f, vertical = maxHeight * 0.04f),
+        horizontalArrangement = Arrangement.Center,
         verticalAlignment = Alignment.CenterVertically,
       ) {
-        Column(
-          modifier = Modifier
-            .width(brandWidth)
-            .padding(top = if (wide) 0.dp else screenHeight * 0.06f),
-        horizontalAlignment = Alignment.CenterHorizontally,
-      ) {
-        Column(
-          modifier = Modifier.offset(y = if (wide) (-52).dp else 0.dp),
-          horizontalAlignment = Alignment.CenterHorizontally,
-        ) {
-          AppLogoMark(size = if (wide) 142.dp else 110.dp)
-          Spacer(modifier = Modifier.height(if (wide) 10.dp else 20.dp))
-          BasicText(
-            text = "往日重现",
-            style = TextStyle(
-              color = Color.White,
-              fontSize = if (wide) 42.sp else 34.sp,
-              fontWeight = FontWeight.Bold,
-              letterSpacing = if (wide) 7.sp else 5.sp,
-              shadow = Shadow(Color.Black.copy(alpha = 0.45f), Offset(0f, 4f), 16f),
-            ),
-          )
-          Spacer(modifier = Modifier.height(if (wide) 12.dp else 18.dp))
-          BasicText(
-            text = "那些瞬间，值得反复回味",
-            style = TextStyle(
-              color = Color.White.copy(alpha = 0.86f),
-              fontSize = if (wide) 18.sp else 15.sp,
-              letterSpacing = 3.sp,
+        if (showBrand) {
+          Column(
+            modifier = Modifier.weight(1f),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+          ) {
+            AppLogoMark(size = logoSize)
+            BasicText(
+              text = "往日重现",
+              style = TextStyle(
+                color = Color.White,
+                fontSize = if (spacious) 42.sp else 32.sp,
+                fontWeight = FontWeight.Bold,
+                letterSpacing = if (spacious) 7.sp else 4.sp,
+                shadow = Shadow(Color.Black.copy(alpha = 0.45f), Offset(0f, 4f), 16f),
+              ),
             )
-          )
+            BasicText(
+              text = "那些瞬间，值得反复回味",
+              style = TextStyle(color = Color.White.copy(alpha = 0.9f), fontSize = if (spacious) 18.sp else 15.sp, letterSpacing = 2.sp),
+            )
+          }
+          Spacer(modifier = Modifier.width(brandSpacing))
         }
-      }
-
         Column(
           modifier = Modifier
             .width(cardWidth)
-            .height(if (wide) screenHeight * 0.80f else screenHeight * 0.92f)
-            .offset(y = if (wide) (-10).dp else 0.dp)
             .background(
               Brush.verticalGradient(
-                listOf(
-                  Color(0x8E5A4A3A),
-                  Color(0x74332722),
-                  Color(0x9A1B1712),
-                ),
+                listOf(Color(0xCA473A33), Color(0xD1272021), Color(0xE01B171A)),
               ),
               RoundedCornerShape(24.dp),
             )
             .border(1.dp, Color.White.copy(alpha = 0.22f), RoundedCornerShape(24.dp))
-            .padding(horizontal = if (wide) 38.dp else 28.dp, vertical = if (wide) 26.dp else 28.dp),
+            .padding(horizontal = if (spacious) 30.dp else 18.dp, vertical = if (compact) 12.dp else 20.dp)
+            .verticalScroll(androidx.compose.foundation.rememberScrollState()),
         ) {
+          Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+            if (!showBrand) AppLogoMark(size = 30.dp)
+            BasicText(
+              text = if (showBrand) "欢迎回家" else "往日重现",
+              style = TextStyle(color = Color.White, fontSize = if (compact) 22.sp else 27.sp, fontWeight = FontWeight.Bold),
+            )
+          }
+          Spacer(modifier = Modifier.height(5.dp))
+          val hint = when {
+            error.isNotBlank() -> error
+            !edited && (statusText.startsWith("已退出登录") || statusText == "已取消连接") -> statusText
+            else -> "选择地址前缀，按确认切换 HTTP 或 HTTPS"
+          }
           BasicText(
-            modifier = Modifier.align(Alignment.CenterHorizontally),
-            text = "欢迎回家",
-            style = TextStyle(
-              color = Color(0xFF6B7CFF),
-              fontSize = if (wide) 30.sp else 25.sp,
-              fontWeight = FontWeight.Bold,
-              shadow = Shadow(Color(0x995C2DFF), Offset(2f, 2f), 11f),
-            ),
+            text = hint,
+            style = TextStyle(color = if (error.isNotBlank()) Color(0xFFFFB9A6) else Color(0xDDE9E8F7), fontSize = 14.sp, lineHeight = 19.sp),
+            maxLines = 2,
+            overflow = TextOverflow.Ellipsis,
           )
-          Spacer(modifier = Modifier.height(if (wide) 16.dp else 18.dp))
-          BasicText(text = "登录地址", style = TextStyle(color = Color(0xFFE9E8F7), fontSize = 14.sp, fontWeight = FontWeight.SemiBold))
-          Spacer(modifier = Modifier.height(8.dp))
+          Spacer(modifier = Modifier.height(gap))
+          if (!compact) {
+            BasicText("后台地址", style = labelStyle)
+            Spacer(modifier = Modifier.height(5.dp))
+          }
           Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            ProtocolChip(
-              focusedRequester = protocolFocus,
-              protocol = if (useHttps) "https://" else "http://",
-              onToggle = { updateServerUrl(!useHttps) },
+            LoginAction(
+              modifier = Modifier.width(92.dp).height(fieldHeight)
+                .focusRequester(protocolFocus)
+                .focusProperties {
+                  right = serverFocus
+                  down = serverFocus
+                },
+              text = if (useHttps) "https://" else "http://",
+              onClick = {
+                edited = true
+                onServerUrlChange("${if (useHttps) "http" else "https"}://$hostPort")
+              },
             )
             GlassLoginField(
-              modifier = Modifier.weight(1f),
-              downFocusRequester = passwordFocus,
+              modifier = Modifier.weight(1f).height(fieldHeight),
               focusRequester = serverFocus,
-              onMoveDown = { usernameFocus.requestFocus() },
-              onValueChange = { updateServerUrl(nextHostPort = it) },
+              up = protocolFocus,
+              down = usernameFocus,
+              left = protocolFocus,
+              keyboardType = androidx.compose.ui.text.input.KeyboardType.Uri,
+              placeholder = "主机名或 IP 地址",
+              onValueChange = {
+                edited = true
+                val input = it.trim()
+                val hasProtocol = input.startsWith("https://", true) || input.startsWith("http://", true)
+                onServerUrlChange(if (hasProtocol) input else "${if (useHttps) "https" else "http"}://$input")
+              },
               value = hostPort,
             )
           }
-          Spacer(modifier = Modifier.height(if (wide) 12.dp else 16.dp))
-          Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-            Column {
-              BasicText(text = "使用 HTTPS", style = TextStyle(color = Color(0xFFE9E8F7), fontSize = 14.sp, fontWeight = FontWeight.SemiBold))
-              Spacer(modifier = Modifier.height(4.dp))
-              BasicText(text = "开启后地址前缀切换为 https://", style = TextStyle(color = Color(0xBFE9E8F7), fontSize = 10.sp))
-            }
-            LoginSwitch(checked = useHttps, onToggle = { updateServerUrl(!useHttps) })
+          Spacer(modifier = Modifier.height(gap))
+          if (!compact) {
+            BasicText("账号", style = labelStyle)
+            Spacer(modifier = Modifier.height(5.dp))
           }
-          Spacer(modifier = Modifier.height(if (wide) 12.dp else 16.dp))
-          BasicText(text = "账号", style = TextStyle(color = Color(0xFFE9E8F7), fontSize = 14.sp, fontWeight = FontWeight.SemiBold))
-          Spacer(modifier = Modifier.height(8.dp))
           GlassLoginField(
-            downFocusRequester = connectFocus,
+            modifier = Modifier.fillMaxWidth().height(fieldHeight),
             focusRequester = usernameFocus,
-            icon = "♙",
-            onMoveDown = { passwordFocus.requestFocus() },
-            onMoveUp = { serverFocus.requestFocus() },
-            onValueChange = onUsernameChange,
-            upFocusRequester = serverFocus,
+            up = serverFocus,
+            down = passwordFocus,
+            label = if (compact) "账号" else null,
+            placeholder = "请输入账号",
+            onValueChange = {
+              edited = true
+              onUsernameChange(it)
+            },
             value = username,
           )
-          Spacer(modifier = Modifier.height(if (wide) 12.dp else 16.dp))
-          BasicText(text = "密码", style = TextStyle(color = Color(0xFFE9E8F7), fontSize = 14.sp, fontWeight = FontWeight.SemiBold))
-          Spacer(modifier = Modifier.height(8.dp))
-          Box {
+          Spacer(modifier = Modifier.height(gap))
+          if (!compact) {
+            BasicText("密码", style = labelStyle)
+            Spacer(modifier = Modifier.height(5.dp))
+          }
+          Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             GlassLoginField(
-              downFocusRequester = connectFocus,
+              modifier = Modifier.weight(1f).height(fieldHeight),
               focusRequester = passwordFocus,
-              icon = "▣",
-              onMoveDown = { connectFocus.requestFocus() },
-              onMoveUp = { usernameFocus.requestFocus() },
-              onValueChange = onPasswordChange,
-              password = !passwordVisible,
-              upFocusRequester = usernameFocus,
+              up = usernameFocus,
+              down = connectFocus,
+              right = visibilityFocus,
+              label = if (compact) "密码" else null,
+              placeholder = "请输入密码",
+              keyboardType = androidx.compose.ui.text.input.KeyboardType.Password,
+              onValueChange = {
+                edited = true
+                onPasswordChange(it)
+              },
+              masked = !passwordVisible,
               value = password,
             )
-            BasicText(
-              modifier = Modifier
-                .align(Alignment.CenterEnd)
-                .padding(end = 20.dp)
-                .clickable { passwordVisible = !passwordVisible },
+            LoginAction(
+              modifier = Modifier.width(66.dp).height(fieldHeight)
+                .focusRequester(visibilityFocus)
+                .focusProperties {
+                  left = passwordFocus
+                  up = usernameFocus
+                  down = connectFocus
+                },
               text = if (passwordVisible) "隐藏" else "查看",
-              style = TextStyle(color = Color(0xFFDAD7E9), fontSize = 11.sp, fontWeight = FontWeight.SemiBold),
+              onClick = { passwordVisible = !passwordVisible },
             )
           }
-          Spacer(modifier = Modifier.height(if (wide) 12.dp else 20.dp))
-          GlassPrimaryButton(
-            focusRequester = connectFocus,
-            onClick = onConnect,
-            onMoveDown = { rememberFocus.requestFocus() },
-            onMoveUp = { passwordFocus.requestFocus() },
+          Spacer(modifier = Modifier.height(gap))
+          LoginAction(
+            modifier = Modifier.fillMaxWidth().height(fieldHeight + 4.dp)
+              .focusRequester(connectFocus)
+              .focusProperties {
+                up = passwordFocus
+                down = rememberFocus
+              },
+            primary = true,
+            onClick = ::submit,
             text = "立即登录",
-            upFocusRequester = passwordFocus,
           )
-          Spacer(modifier = Modifier.height(10.dp))
-          Row(modifier = Modifier.align(Alignment.CenterHorizontally), verticalAlignment = Alignment.CenterVertically) {
-            Box(modifier = Modifier.size(8.dp).background(Color(0xFF76E363), RoundedCornerShape(4.dp)))
-            Spacer(modifier = Modifier.height(4.dp))
-            Spacer(modifier = Modifier.width(8.dp))
-            BasicText(text = statusText.ifBlank { "系统已就绪，等待登录" }, style = TextStyle(color = Color(0xDDE9E8F7), fontSize = 12.sp))
-          }
-          Spacer(modifier = Modifier.height(10.dp))
-          Row(modifier = Modifier.align(Alignment.CenterHorizontally), horizontalArrangement = Arrangement.spacedBy(18.dp)) {
-            SmallGlassLink(
-              focusRequester = rememberFocus,
+          Spacer(modifier = Modifier.height(gap))
+          Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+            LoginAction(
+              modifier = Modifier.weight(1f).height(38.dp)
+                .focusRequester(rememberFocus)
+                .focusProperties {
+                  up = connectFocus
+                  right = autoLoginFocus
+                },
               onClick = { onRememberPasswordChange(!rememberPassword) },
-              text = if (rememberPassword) "✓ 记住密码" else "记住密码",
+              checked = rememberPassword,
+              text = "记住密码",
             )
-            SmallGlassLink(
-              focusRequester = autoLoginFocus,
+            LoginAction(
+              modifier = Modifier.weight(1f).height(38.dp)
+                .focusRequester(autoLoginFocus)
+                .focusProperties {
+                  up = connectFocus
+                  left = rememberFocus
+                },
               onClick = { onAutoLoginChange(!autoLoginEnabled) },
-              text = if (autoLoginEnabled) "✓ 自动登录" else "自动登录",
+              checked = autoLoginEnabled,
+              text = "自动登录",
             )
           }
         }
       }
-    }
-  }
-}
-
-@Composable
-private fun TvConnectingScreen(serverUrl: String) {
-  TvShell {
-    Box(modifier = Modifier.fillMaxSize()) {
-      Column(modifier = Modifier.align(Alignment.Center), horizontalAlignment = Alignment.CenterHorizontally) {
-        BasicText(
-          text = "Connecting to backend",
-          style = TextStyle(color = warmText, fontSize = 24.sp, fontWeight = FontWeight.SemiBold),
-        )
-        Spacer(modifier = Modifier.height(10.dp))
-        BasicText(text = serverUrl, style = TextStyle(color = mutedText, fontSize = 16.sp))
-        Spacer(modifier = Modifier.height(28.dp))
-        BasicText(text = ".....", style = TextStyle(color = accent, fontSize = 36.sp))
-      }
-    }
-  }
-}
-
-@Composable
-private fun TvAlbumSelectionScreen(
-  albums: List<TvAlbum>,
-  imageLoader: ImageLoader,
-  onBack: () -> Unit,
-  onHelp: () -> Unit,
-  onLogout: () -> Unit,
-  onOpenSystem: () -> Unit,
-  onSelectAlbum: (Int) -> Unit,
-  selectedIndex: Int,
-  setSelectedIndex: (Int) -> Unit,
-) {
-  val focusRequester = remember { FocusRequester() }
-  val backgroundCover = remember(albums.map { it.coverUrl }) {
-    albums.map { it.coverUrl }.filter { it.isNotBlank() }.shuffled().firstOrNull()
-  }
-
-  LaunchedEffect(Unit) {
-    focusRequester.requestFocusWhenReady()
-  }
-
-  TvShell(backgroundImage = backgroundCover, imageLoader = imageLoader) {
-    Column(
-      modifier = Modifier
-        .fillMaxSize()
-        .focusRequester(focusRequester)
-        .onPreviewKeyEvent { event ->
-          if (event.type != KeyEventType.KeyUp) return@onPreviewKeyEvent false
-          if (event.nativeKeyEvent.keyCode == AndroidKeyEvent.KEYCODE_MENU) {
-            onLogout()
-            return@onPreviewKeyEvent true
-          }
-          when (event.key) {
-            Key.DirectionLeft, Key.DirectionUp -> {
-              setSelectedIndex((selectedIndex - 1).coerceAtLeast(0))
-              true
-            }
-            Key.DirectionRight, Key.DirectionDown -> {
-              setSelectedIndex((selectedIndex + 1).coerceAtMost((albums.size - 1).coerceAtLeast(0)))
-              true
-            }
-            Key.DirectionCenter, Key.Enter -> {
-              if (albums.isNotEmpty()) onSelectAlbum(selectedIndex)
-              true
-            }
-            Key.Back -> {
-              onBack()
-              true
-            }
-            Key.Menu -> {
-              onLogout()
-              true
-            }
-            else -> false
-          }
-        }
-        .focusable()
-        .padding(horizontal = 66.dp, vertical = 46.dp),
-    ) {
-      TopHint("按 ↑↓ 选择相册，按 OK 确认播放")
-      BasicText(
-        text = "选择要播放的图包",
-        style = TextStyle(color = accent, fontSize = 34.sp, fontWeight = FontWeight.SemiBold),
-      )
-      Spacer(modifier = Modifier.height(16.dp))
-      BasicText(text = "${albums.size} 个相册", style = TextStyle(color = mutedText, fontSize = 20.sp))
-      Spacer(modifier = Modifier.height(44.dp))
-      Row(horizontalArrangement = Arrangement.spacedBy(48.dp)) {
-        albums.take(6).forEachIndexed { index, album ->
-          AlbumCard(
-            album = album,
-            onClick = {
-              setSelectedIndex(index)
-              onSelectAlbum(index)
-            },
-            selected = index == selectedIndex,
-          )
-        }
-      }
-      Spacer(modifier = Modifier.weight(1f))
-      FooterNav("↑↓  选择相册        OK  确认播放        ←  返回上一级")
-    }
-  }
-}
-
-@Composable
-private fun TvAlbumDetailScreen(
-  album: TvAlbum,
-  imageLoader: ImageLoader,
-  onBack: () -> Unit,
-  onOpenSettings: () -> Unit,
-  onStart: () -> Unit,
-) {
-  val focusRequester = remember { FocusRequester() }
-
-  TvShell {
-    Row(
-      modifier = Modifier
-        .fillMaxSize()
-        .focusRequester(focusRequester)
-        .clickable(
-          enabled = isTouchActivationEnabled(TvTouchTarget.AlbumDetail),
-          onClick = onStart,
-        )
-        .onPreviewKeyEvent { event ->
-          if (event.type != KeyEventType.KeyUp) return@onPreviewKeyEvent false
-          when (event.key) {
-            Key.DirectionCenter, Key.Enter -> {
-              onStart()
-              true
-            }
-            Key.DirectionDown -> {
-              onOpenSettings()
-              true
-            }
-            Key.Back -> {
-              onBack()
-              true
-            }
-            else -> false
-          }
-        }
-        .focusable()
-        .padding(horizontal = 44.dp, vertical = 36.dp),
-      horizontalArrangement = Arrangement.spacedBy(30.dp),
-      verticalAlignment = Alignment.CenterVertically,
-    ) {
-      Column(modifier = Modifier.width(360.dp)) {
-        BasicText(text = album.title, style = TextStyle(color = accent, fontSize = 22.sp, fontWeight = FontWeight.SemiBold))
-        Spacer(modifier = Modifier.height(18.dp))
-        InfoRow("Photos", "${album.photoCount}")
-        InfoRow("Updated", album.updatedAt)
-        InfoRow("Scenes", "${album.sceneCount}")
-        Spacer(modifier = Modifier.height(20.dp))
-        BasicText(text = album.description, style = TextStyle(color = mutedText, fontSize = 15.sp))
-        Spacer(modifier = Modifier.height(20.dp))
-        AmberButtonLabel("Start")
-        Spacer(modifier = Modifier.height(8.dp))
-        DarkButtonLabel("播放设置")
-      }
-
-      HeroImage(imageLoader = imageLoader, imageUrl = album.coverUrl, modifier = Modifier.weight(1f))
     }
   }
 }
 
 @Composable
 private fun TvPhotoPlayerScreen(
+  autoplayEnabled: Boolean,
   currentIndex: Int,
   imageLoader: ImageLoader,
   item: TvPlaylistItem,
@@ -1388,545 +1452,53 @@ private fun TvPhotoPlayerScreen(
   onNext: () -> Unit,
   onOpenQueue: () -> Unit,
   onOpenSettings: () -> Unit,
+  onSelectPlaybackMode: (AlbumPlaybackMode) -> Unit,
   onPrevious: () -> Unit,
+  onPhotoReady: (TvPlaylistItem) -> Unit,
+  playbackSession: AlbumPlaybackSession,
+  renderCache: AlbumRenderCache,
   playbackSessionSeed: Int,
+  visitNonce: Long,
+  playbackPreferences: TvPlaybackPreferences,
+  savingPlaybackPreferences: Boolean,
+  playbackPreferencesMessage: String,
+  foregroundVisible: Boolean,
   playbackStatusText: String,
 ) {
   return MemoryExhibitionPlayer(
+    autoplayEnabled = autoplayEnabled,
     currentIndex = currentIndex,
     imageLoader = imageLoader,
     item = item,
     itemCount = itemCount,
-    nextItem = if (items.isNotEmpty()) items[(currentIndex + 1) % items.size] else null,
+    items = items,
+    playbackSession = playbackSession,
+    renderCache = renderCache,
     playbackSessionSeed = playbackSessionSeed,
+    visitNonce = visitNonce,
+    playbackMode = playbackPreferences.mode,
+    savingPlaybackPreferences = savingPlaybackPreferences,
+    playbackPreferencesMessage = playbackPreferencesMessage,
+    themeId = playbackPreferences.themeId,
+    reducedMotion = playbackPreferences.reducedMotion,
+    intervalMillis = playbackPreferences.intervalMillis,
+    foregroundVisible = foregroundVisible,
     onAutoNext = onAutoNext,
     onBack = onBack,
     onNext = onNext,
     onOpenQueue = onOpenQueue,
     onPrevious = onPrevious,
+    onPhotoReady = onPhotoReady,
     playbackStatusText = playbackStatusText,
     touchEnabled = isTouchActivationEnabled(TvTouchTarget.Player),
     onOpenSettings = onOpenSettings,
-    thumbnailStrip = {
-      ThumbnailStrip(imageLoader = imageLoader, items = items, currentIndex = currentIndex)
-    },
+    onSelectPlaybackMode = onSelectPlaybackMode,
   )
-  val focusRequester = remember { FocusRequester() }
-  var imageLoadState by remember(item.displayImageUrl) { mutableStateOf(TvImageLoadState.Loading) }
-  var showPlaybackChrome by remember { mutableStateOf(true) }
-  var chromeVisibilityTick by remember { mutableIntStateOf(0) }
-  LaunchedEffect(currentIndex, item.photoId, item.durationMs, itemCount) {
-    if (itemCount > 1) {
-      delay(item.durationMs.coerceAtLeast(3_000L))
-      onAutoNext()
-    }
-  }
-  LaunchedEffect(chromeVisibilityTick) {
-    delay(3_000L)
-    showPlaybackChrome = false
-  }
-  fun revealPlaybackChrome() {
-    showPlaybackChrome = true
-    chromeVisibilityTick += 1
-  }
 
-  Box(
-    modifier = Modifier
-      .fillMaxSize()
-      .background(Color.Black)
-      .focusRequester(focusRequester)
-      .clickable(
-        enabled = isTouchActivationEnabled(TvTouchTarget.Player),
-        onClick = { revealPlaybackChrome() },
-      )
-      .onPreviewKeyEvent { event ->
-        if (event.type != KeyEventType.KeyUp) return@onPreviewKeyEvent false
-        when (event.key) {
-          Key.DirectionRight -> {
-            onNext()
-            true
-          }
-          Key.DirectionLeft -> {
-            onPrevious()
-            true
-          }
-          Key.DirectionCenter, Key.Enter, Key.DirectionDown -> {
-            revealPlaybackChrome()
-            true
-          }
-          Key.DirectionUp -> {
-            onOpenQueue()
-            true
-          }
-          Key.Back -> {
-            onBack()
-            true
-          }
-          else -> false
-        }
-      }
-      .focusable(),
-  ) {
-    AsyncImage(
-      model = ImageRequest.Builder(LocalContext.current).data(item.displayImageUrl).build(),
-      imageLoader = imageLoader,
-      contentDescription = item.captionTitle,
-      contentScale = ContentScale.Crop,
-      onError = { imageLoadState = TvImageLoadState.Error },
-      onLoading = { imageLoadState = TvImageLoadState.Loading },
-      onSuccess = { imageLoadState = TvImageLoadState.Ready },
-      modifier = Modifier.fillMaxSize(),
-    )
-    Box(
-      modifier = Modifier
-        .fillMaxSize()
-        .background(
-          Brush.verticalGradient(
-            listOf(Color.Transparent, Color(0x33000000), Color(0xE6000000)),
-          ),
-        ),
-    )
-    Box(
-      modifier = Modifier
-        .fillMaxSize()
-        .background(
-          Brush.horizontalGradient(
-            listOf(Color(0x8F000000), Color(0x33000000), Color.Transparent),
-          ),
-        ),
-    )
-
-    BasicText(
-      modifier = Modifier.align(Alignment.TopEnd).padding(horizontal = 42.dp, vertical = 30.dp),
-      text = "22:30   ${currentIndex + 1} / $itemCount",
-      style = TextStyle(color = Color(0xCCFFF3DF), fontSize = 17.sp),
-    )
-
-    BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
-      val safeArea = item.safeArea.normalized()
-      val captionLines = item.captionLines()
-      Column(
-        modifier = Modifier
-          .align(Alignment.TopStart)
-          .padding(
-            start = maxWidth * safeArea.x,
-            top = maxHeight * safeArea.y,
-          )
-          .width(maxWidth * safeArea.w),
-        horizontalAlignment = item.captionHorizontalAlignment(),
-      ) {
-        captionLines.forEachIndexed { index, line ->
-          val isEmphasis = index == 1 && captionLines.size > 1
-          BasicText(
-            text = line,
-            style = TextStyle(
-              color = if (isEmphasis) Color(0xFFFFE7B8) else item.captionColor().copy(alpha = 0.92f),
-              fontFamily = if (isEmphasis) FontFamily.Cursive else item.captionFontFamily(),
-              fontSize = if (isEmphasis) 58.sp else 42.sp,
-              fontWeight = item.captionFontWeight(isEmphasis),
-              lineHeight = if (isEmphasis) 64.sp else 52.sp,
-              letterSpacing = if (isEmphasis) 2.sp else 3.sp,
-              shadow = Shadow(
-                color = Color.Black.copy(alpha = 0.36f),
-                offset = Offset(0f, 3f),
-                blurRadius = 8f,
-              ),
-            ),
-          )
-          if (index != captionLines.lastIndex) Spacer(modifier = Modifier.height(8.dp))
-        }
-      }
-    }
-
-    AnimatedVisibility(
-      visible = showPlaybackChrome,
-      exit = fadeOut(animationSpec = tween(durationMillis = 1_800)),
-      modifier = Modifier.align(Alignment.BottomStart),
-    ) {
-      Column(
-        modifier = Modifier
-          .fillMaxWidth()
-          .padding(horizontal = 64.dp, vertical = 34.dp),
-      ) {
-        BasicText(text = item.metaLine, style = TextStyle(color = mutedText, fontSize = 17.sp))
-        if (playbackStatusText.isNotBlank()) {
-          Spacer(modifier = Modifier.height(10.dp))
-          BasicText(text = playbackStatusText, style = TextStyle(color = softText, fontSize = 14.sp))
-        }
-        Spacer(modifier = Modifier.height(16.dp))
-        ThumbnailStrip(imageLoader = imageLoader, items = items, currentIndex = currentIndex)
-      }
-    }
-
-    when (imageLoadState) {
-      TvImageLoadState.Loading -> TvOverlayStatus(Modifier.align(Alignment.Center), "正在加载图片", item.captionTitle)
-      TvImageLoadState.Error -> TvOverlayStatus(Modifier.align(Alignment.Center), "图片加载失败", item.displayImageUrl)
-      TvImageLoadState.Ready -> Unit
-    }
-  }
 }
 
 @Composable
-private fun TvPlaybackSettingsScreen(
-  album: TvAlbum?,
-  imageLoader: ImageLoader,
-  onBack: () -> Unit,
-  onCheckUpdate: () -> Unit,
-  onOpenScan: () -> Unit,
-  selectedIndex: Int,
-  setSelectedIndex: (Int) -> Unit,
-) {
-  val focusRequester = remember { FocusRequester() }
-  val options = listOf("播放设置", "返回相册", "重新扫描", "检查更新", "照片队列", "系统信息", "使用帮助")
-
-  TvShell(backgroundImage = album?.coverUrl, imageLoader = imageLoader) {
-    Row(
-      modifier = Modifier
-        .fillMaxSize()
-        .focusRequester(focusRequester)
-        .onPreviewKeyEvent { event ->
-          if (event.type != KeyEventType.KeyUp) return@onPreviewKeyEvent false
-          when (event.key) {
-            Key.DirectionUp -> {
-              setSelectedIndex((selectedIndex - 1).coerceAtLeast(0))
-              true
-            }
-            Key.DirectionDown -> {
-              setSelectedIndex((selectedIndex + 1).coerceAtMost(options.lastIndex))
-              true
-            }
-            Key.DirectionCenter, Key.Enter -> {
-              when (selectedIndex) {
-                1 -> onBack()
-                2 -> onOpenScan()
-                3 -> onCheckUpdate()
-              }
-              true
-            }
-            Key.Back -> {
-              onBack()
-              true
-            }
-            else -> false
-          }
-        }
-        .focusable()
-        .padding(horizontal = 34.dp, vertical = 32.dp),
-      horizontalArrangement = Arrangement.spacedBy(24.dp),
-    ) {
-      TvPanel(modifier = Modifier.width(260.dp)) {
-        options.forEachIndexed { index, option ->
-          MenuRow(label = option, selected = index == selectedIndex)
-        }
-      }
-      TvPanel(modifier = Modifier.weight(1f)) {
-        BasicText(text = "播放设置", style = TextStyle(color = accent, fontSize = 18.sp, fontWeight = FontWeight.SemiBold))
-        Spacer(modifier = Modifier.height(16.dp))
-        SettingRow("Mode", "Sequence")
-        SettingRow("Duration", "8 sec")
-        SettingRow("Transition", "Fade")
-        SettingRow("Title", "On")
-        SettingRow("Caption", "On")
-        SettingRow("Date", "On")
-        SettingRow("Shuffle", "Off")
-        SettingRow("Update", "菜单中选择“检查更新”")
-      }
-      HeroImage(imageLoader = imageLoader, imageUrl = album?.coverUrl ?: "", modifier = Modifier.width(360.dp))
-    }
-  }
-}
-
-@Composable
-private fun TvQueueScreen(
-  imageLoader: ImageLoader,
-  items: List<TvPlaylistItem>,
-  onBack: () -> Unit,
-  onConfirm: () -> Unit,
-  selectedIndex: Int,
-  setSelectedIndex: (Int) -> Unit,
-) {
-  val focusRequester = remember { FocusRequester() }
-  TvShell {
-    Column(
-      modifier = Modifier
-        .fillMaxSize()
-        .focusRequester(focusRequester)
-        .onPreviewKeyEvent { event ->
-          if (event.type != KeyEventType.KeyUp) return@onPreviewKeyEvent false
-          when (event.key) {
-            Key.DirectionLeft -> {
-              setSelectedIndex((selectedIndex - 1).coerceAtLeast(0))
-              true
-            }
-            Key.DirectionRight -> {
-              setSelectedIndex((selectedIndex + 1).coerceAtMost((items.size - 1).coerceAtLeast(0)))
-              true
-            }
-            Key.DirectionCenter, Key.Enter -> {
-              onConfirm()
-              true
-            }
-            Key.Back -> {
-              onBack()
-              true
-            }
-            else -> false
-          }
-        }
-        .focusable()
-        .padding(horizontal = 34.dp, vertical = 30.dp),
-    ) {
-      BasicText(text = "Queue: ${items.size}", style = TextStyle(color = warmText, fontSize = 18.sp, fontWeight = FontWeight.SemiBold))
-      Spacer(modifier = Modifier.height(18.dp))
-      Row(horizontalArrangement = Arrangement.spacedBy(14.dp)) {
-        items.take(8).forEachIndexed { index, item ->
-          QueueCard(
-            imageLoader = imageLoader,
-            item = item,
-            index = index,
-            onClick = {
-              setSelectedIndex(index)
-              onConfirm()
-            },
-            selected = index == selectedIndex,
-          )
-        }
-      }
-      Spacer(modifier = Modifier.height(16.dp))
-      FooterNav("Arrows select    OK play    Back previous")
-    }
-  }
-}
-
-@Composable
-private fun TvSystemInfoScreen(
-  deviceToken: String,
-  onBack: () -> Unit,
-  onHelp: () -> Unit,
-  serverUrl: String,
-) {
-  val focusRequester = remember { FocusRequester() }
-  TvShell {
-    Row(
-      modifier = Modifier
-        .fillMaxSize()
-        .focusRequester(focusRequester)
-        .onPreviewKeyEvent { event ->
-          if (event.type != KeyEventType.KeyUp) return@onPreviewKeyEvent false
-          when (event.key) {
-            Key.DirectionRight, Key.DirectionCenter, Key.Enter -> {
-              onHelp()
-              true
-            }
-            Key.Back -> {
-              onBack()
-              true
-            }
-            else -> false
-          }
-        }
-        .focusable()
-        .padding(horizontal = 44.dp, vertical = 42.dp),
-      horizontalArrangement = Arrangement.spacedBy(36.dp),
-      verticalAlignment = Alignment.CenterVertically,
-    ) {
-      TvPanel(modifier = Modifier.weight(1f)) {
-        BasicText(text = "系统信息", style = TextStyle(color = accent, fontSize = 20.sp, fontWeight = FontWeight.SemiBold))
-        Spacer(modifier = Modifier.height(18.dp))
-        InfoRow("设备名称", "客厅电视")
-        InfoRow("App 版本", "v1.0.0")
-        InfoRow("Device ID", if (deviceToken.isBlank()) "Not connected" else "TV-20240520-001")
-        InfoRow("后端地址", serverUrl)
-        InfoRow("存储空间", "120 GB 可用 / 500 GB")
-        InfoRow("Network", if (deviceToken.isBlank()) "Not connected" else "Connected")
-      }
-      TvPanel(modifier = Modifier.width(260.dp)) {
-        BasicText(text = "手机扫码管理", style = TextStyle(color = warmText, fontSize = 16.sp, fontWeight = FontWeight.SemiBold))
-        Spacer(modifier = Modifier.height(16.dp))
-        FakeQr()
-        Spacer(modifier = Modifier.height(12.dp))
-        BasicText(text = "扫描二维码进入图包和设备设置", style = TextStyle(color = mutedText, fontSize = 12.sp))
-      }
-    }
-  }
-}
-
-@Composable
-private fun TvScanProgressScreen(progress: Int) {
-  TvShell {
-    Row(
-      modifier = Modifier
-        .fillMaxSize()
-        .padding(horizontal = 72.dp, vertical = 64.dp),
-      horizontalArrangement = Arrangement.spacedBy(48.dp),
-      verticalAlignment = Alignment.CenterVertically,
-    ) {
-      BasicText(text = "*", style = TextStyle(color = accent, fontSize = 96.sp))
-      TvPanel(modifier = Modifier.width(460.dp)) {
-        BasicText(text = "Scanning photos", style = TextStyle(color = warmText, fontSize = 20.sp, fontWeight = FontWeight.SemiBold))
-        Spacer(modifier = Modifier.height(10.dp))
-        BasicText(text = "正在读取图片文件...", style = TextStyle(color = mutedText, fontSize = 14.sp))
-        Spacer(modifier = Modifier.height(20.dp))
-        ProgressBar(progress)
-        Spacer(modifier = Modifier.height(8.dp))
-        BasicText(text = "$progress%", style = TextStyle(color = accent, fontSize = 13.sp))
-      }
-    }
-  }
-}
-
-@Composable
-private fun TvScanDoneScreen(count: Int, onConfirm: () -> Unit) {
-  val focusRequester = remember { FocusRequester() }
-  TvShell {
-    Column(
-      modifier = Modifier
-        .fillMaxSize()
-        .focusRequester(focusRequester)
-        .clickable(
-          enabled = isTouchActivationEnabled(TvTouchTarget.ScanDone),
-          onClick = onConfirm,
-        )
-        .onPreviewKeyEvent { event ->
-          if (event.type == KeyEventType.KeyUp && (event.key == Key.Enter || event.key == Key.DirectionCenter)) {
-            onConfirm()
-            true
-          } else {
-            false
-          }
-        }
-        .focusable(),
-      horizontalAlignment = Alignment.CenterHorizontally,
-      verticalArrangement = Arrangement.Center,
-    ) {
-      BasicText(text = "OK", style = TextStyle(color = Color(0xFF75C982), fontSize = 86.sp))
-      Spacer(modifier = Modifier.height(18.dp))
-      BasicText(text = "扫描完成", style = TextStyle(color = accent, fontSize = 24.sp, fontWeight = FontWeight.SemiBold))
-      Spacer(modifier = Modifier.height(10.dp))
-      BasicText(text = "Found $count photos", style = TextStyle(color = mutedText, fontSize = 16.sp))
-      Spacer(modifier = Modifier.height(24.dp))
-      AmberButtonLabel("确定")
-    }
-  }
-}
-
-@Composable
-private fun TvDisconnectedScreen(detail: String, onBack: () -> Unit, onRetry: () -> Unit) {
-  val focusRequester = remember { FocusRequester() }
-  TvShell {
-    Column(
-      modifier = Modifier
-        .fillMaxSize()
-        .focusRequester(focusRequester)
-        .onPreviewKeyEvent { event ->
-          if (event.type != KeyEventType.KeyUp) return@onPreviewKeyEvent false
-          when (event.key) {
-            Key.DirectionCenter, Key.Enter -> {
-              onRetry()
-              true
-            }
-            Key.Back -> {
-              onBack()
-              true
-            }
-            else -> false
-          }
-        }
-        .focusable(),
-      horizontalAlignment = Alignment.CenterHorizontally,
-      verticalArrangement = Arrangement.Center,
-    ) {
-      BasicText(text = "Not connected to backend", style = TextStyle(color = accent, fontSize = 28.sp, fontWeight = FontWeight.SemiBold))
-      Spacer(modifier = Modifier.height(12.dp))
-      BasicText(text = detail, style = TextStyle(color = mutedText, fontSize = 16.sp))
-      Spacer(modifier = Modifier.height(24.dp))
-      AmberButtonLabel("重试")
-      Spacer(modifier = Modifier.height(8.dp))
-      DarkButtonLabel("网络设置")
-    }
-  }
-}
-
-@Composable
-private fun TvHelpScreen(onBack: () -> Unit) {
-  val focusRequester = remember { FocusRequester() }
-  TvShell {
-    Row(
-      modifier = Modifier
-        .fillMaxSize()
-        .focusRequester(focusRequester)
-        .onPreviewKeyEvent { event ->
-          if (event.type == KeyEventType.KeyUp && event.key == Key.Back) {
-            onBack()
-            true
-          } else {
-            false
-          }
-        }
-        .focusable()
-        .padding(horizontal = 52.dp, vertical = 46.dp),
-      horizontalArrangement = Arrangement.spacedBy(50.dp),
-      verticalAlignment = Alignment.CenterVertically,
-    ) {
-      TvPanel(modifier = Modifier.width(420.dp)) {
-        BasicText(text = "使用帮助", style = TextStyle(color = accent, fontSize = 20.sp, fontWeight = FontWeight.SemiBold))
-        Spacer(modifier = Modifier.height(14.dp))
-        HelpRow("如何配置后端地址")
-        HelpRow("如何选择图包播放")
-        HelpRow("如何查看播放队列")
-        HelpRow("播放设置说明")
-        HelpRow("常见问题")
-      }
-      TvPanel(modifier = Modifier.weight(1f)) {
-        BasicText(text = "Remote control", style = TextStyle(color = warmText, fontSize = 18.sp, fontWeight = FontWeight.SemiBold))
-        Spacer(modifier = Modifier.height(18.dp))
-        BasicText(text = "Arrows select, OK play, Back previous", style = TextStyle(color = mutedText, fontSize = 16.sp))
-      }
-    }
-  }
-}
-
-@Composable
-private fun TvEmptyAlbumScreen(copy: TvEmptyStateCopy, onBack: () -> Unit, onRetry: () -> Unit) {
-  val focusRequester = remember { FocusRequester() }
-  TvShell {
-    Column(
-      modifier = Modifier
-        .fillMaxSize()
-        .focusRequester(focusRequester)
-        .clickable(
-          enabled = isTouchActivationEnabled(TvTouchTarget.EmptyState),
-          onClick = onRetry,
-        )
-        .onPreviewKeyEvent { event ->
-          if (event.type != KeyEventType.KeyUp) return@onPreviewKeyEvent false
-          when (event.key) {
-            Key.DirectionCenter, Key.Enter -> {
-              onRetry()
-              true
-            }
-            Key.Back -> {
-              onBack()
-              true
-            }
-            else -> false
-          }
-        }
-        .focusable(),
-      horizontalAlignment = Alignment.CenterHorizontally,
-      verticalArrangement = Arrangement.Center,
-    ) {
-      BasicText(text = copy.title, style = TextStyle(color = accent, fontSize = 28.sp, fontWeight = FontWeight.SemiBold))
-      Spacer(modifier = Modifier.height(12.dp))
-      BasicText(text = copy.description, style = TextStyle(color = mutedText, fontSize = 16.sp))
-      Spacer(modifier = Modifier.height(24.dp))
-      AmberButtonLabel("重试")
-    }
-  }
-}
-
-@Composable
-private fun TvShell(
+internal fun TvShell(
   backgroundImage: String? = null,
   imageLoader: ImageLoader? = null,
   content: @Composable BoxScope.() -> Unit,
@@ -2026,635 +1598,128 @@ private fun AppLogoMark(size: androidx.compose.ui.unit.Dp = 170.dp) {
 }
 
 @Composable
-private fun ProtocolChip(
-  focusedRequester: FocusRequester,
-  protocol: String,
-  onToggle: () -> Unit,
+private fun LoginAction(
+  modifier: Modifier,
+  text: String,
+  primary: Boolean = false,
+  checked: Boolean? = null,
+  onClick: () -> Unit,
 ) {
   var focused by remember { mutableStateOf(false) }
+  val shape = RoundedCornerShape(10.dp)
+  val background = when {
+    primary -> Brush.horizontalGradient(listOf(Color(0xFF2860DF), Color(0xFF933ADF)))
+    else -> androidx.compose.ui.graphics.SolidColor(
+      when {
+        focused -> Color(0xFF5266B8)
+        checked == true -> Color(0x665B68B9)
+        else -> Color.White.copy(alpha = 0.12f)
+      },
+    )
+  }
   Row(
-    modifier = Modifier
-      .width(98.dp)
-      .height(38.dp)
-      .focusRequester(focusedRequester)
+    modifier = modifier
       .onFocusChanged { focused = it.isFocused }
-      .onPreviewKeyEvent { event ->
-        if (shouldHandleTvActivation(event.type) && (event.key == Key.DirectionCenter || event.key == Key.Enter)) {
-          onToggle()
-          true
-        } else {
-          false
-        }
-      }
-      .focusable()
-      .clickable { onToggle() }
-      .background(Color.White.copy(alpha = if (focused) 0.28f else 0.18f), RoundedCornerShape(10.dp))
-      .border(1.dp, if (focused) Color(0xFF8FA2FF) else Color.White.copy(alpha = 0.10f), RoundedCornerShape(10.dp))
-      .padding(horizontal = 14.dp),
+      .background(background, shape)
+      .border(if (focused) 2.dp else 1.dp, if (focused) Color.White else Color.White.copy(alpha = 0.16f), shape)
+      .clickable(onClick = onClick),
     verticalAlignment = Alignment.CenterVertically,
-    horizontalArrangement = Arrangement.SpaceBetween,
+    horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally),
   ) {
-    BasicText(text = protocol, style = TextStyle(color = Color.White, fontSize = 16.sp, fontWeight = FontWeight.SemiBold))
-    BasicText(text = "⌄", style = TextStyle(color = Color(0xCCFFFFFF), fontSize = 18.sp))
+    if (checked != null) {
+      Box(
+        modifier = Modifier.size(16.dp).border(1.dp, Color.White.copy(alpha = 0.8f), RoundedCornerShape(4.dp)),
+        contentAlignment = Alignment.Center,
+      ) {
+        if (checked) BasicText("✓", style = TextStyle(color = Color.White, fontSize = 12.sp, fontWeight = FontWeight.Bold))
+      }
+    }
+    BasicText(
+      text = text,
+      style = TextStyle(color = Color.White, fontSize = if (primary) 18.sp else 15.sp, fontWeight = FontWeight.SemiBold),
+      maxLines = 1,
+      overflow = TextOverflow.Ellipsis,
+    )
   }
 }
 
 @Composable
 private fun GlassLoginField(
-  modifier: Modifier = Modifier,
-  downFocusRequester: FocusRequester? = null,
+  modifier: Modifier,
   focusRequester: FocusRequester,
-  icon: String? = null,
-  onMoveDown: (() -> Unit)? = null,
-  onMoveUp: (() -> Unit)? = null,
+  up: FocusRequester,
+  down: FocusRequester,
+  left: FocusRequester? = null,
+  right: FocusRequester? = null,
+  label: String? = null,
+  placeholder: String,
+  keyboardType: androidx.compose.ui.text.input.KeyboardType = androidx.compose.ui.text.input.KeyboardType.Text,
   onValueChange: (String) -> Unit,
-  password: Boolean = false,
-  upFocusRequester: FocusRequester? = null,
+  masked: Boolean = false,
   value: String,
 ) {
   var focused by remember { mutableStateOf(false) }
-  var fieldValue by remember {
+  var editValue by remember {
     mutableStateOf(TextFieldValue(value, selection = TextRange(value.length)))
   }
-  LaunchedEffect(value) {
-    if (value != fieldValue.text) {
-      fieldValue = TextFieldValue(value, selection = TextRange(value.length))
-    }
-  }
+  // A pasted URL can change the protocol without changing the host shown in this field.
+  val fieldValue = if (editValue.text == value) editValue else TextFieldValue(value, selection = TextRange(value.length))
   Row(
     modifier = modifier
-      .fillMaxWidth()
-      .height(38.dp)
-      .focusProperties {
-        if (downFocusRequester != null) down = downFocusRequester
-        if (upFocusRequester != null) up = upFocusRequester
-      }
-      .focusRequester(focusRequester)
-      .onFocusChanged { focused = it.isFocused }
       .onPreviewKeyEvent { event ->
         if (!shouldHandleTvFocusMove(event.type)) return@onPreviewKeyEvent false
-        when (event.key) {
-          Key.DirectionDown -> {
-            onMoveDown?.invoke()
-            onMoveDown != null
-          }
-          Key.DirectionUp -> {
-            onMoveUp?.invoke()
-            onMoveUp != null
-          }
-          else -> false
-        }
+        val cursor = fieldValue.selection
+        val target = when (event.key) {
+          Key.DirectionDown -> down
+          Key.DirectionUp -> up
+          Key.DirectionLeft -> left?.takeIf { cursor.collapsed && cursor.start == 0 }
+          Key.DirectionRight -> right?.takeIf { cursor.collapsed && cursor.end == fieldValue.text.length }
+          else -> null
+        } ?: return@onPreviewKeyEvent false
+        target.requestFocus()
+        true
       }
-      .background(Color.White.copy(alpha = if (focused) 0.26f else 0.16f), RoundedCornerShape(10.dp))
-      .border(1.dp, if (focused) Color(0xFF8FA2FF) else Color.White.copy(alpha = 0.08f), RoundedCornerShape(10.dp))
-      .padding(horizontal = 14.dp),
+      .background(Color.White.copy(alpha = if (focused) 0.22f else 0.12f), RoundedCornerShape(10.dp))
+      .border(if (focused) 2.dp else 1.dp, if (focused) Color(0xFFB5C3FF) else Color.White.copy(alpha = 0.14f), RoundedCornerShape(10.dp))
+      .padding(horizontal = 12.dp),
     verticalAlignment = Alignment.CenterVertically,
   ) {
-    if (icon != null) {
-      BasicText(text = icon, style = TextStyle(color = Color(0xFFDAD7E9), fontSize = 15.sp))
+    if (label != null) {
+      BasicText(text = label, style = TextStyle(color = Color(0xFFDAD7E9), fontSize = 14.sp))
       Spacer(modifier = Modifier.width(12.dp))
     }
     BasicTextField(
       value = fieldValue,
       onValueChange = {
-        fieldValue = it
+        editValue = it
         if (it.text != value) onValueChange(it.text)
       },
       singleLine = true,
-      textStyle = TextStyle(color = Color.White, fontSize = 15.sp, fontWeight = FontWeight.Medium),
-      visualTransformation = if (password) PasswordVisualTransformation() else VisualTransformation.None,
-      modifier = Modifier.weight(1f),
-    )
-  }
-}
-
-@Composable
-private fun LoginSwitch(checked: Boolean, onToggle: () -> Unit) {
-  Box(
-    modifier = Modifier
-      .width(78.dp)
-      .height(34.dp)
-      .clickable { onToggle() }
-      .background(
-        if (checked) Brush.horizontalGradient(listOf(Color(0xFF3A7BFF), Color(0xFFB755FF))) else Brush.horizontalGradient(listOf(Color(0x66555555), Color(0x66555555))),
-        RoundedCornerShape(20.dp),
-      )
-      .padding(4.dp),
-  ) {
-    Box(
-      modifier = Modifier
-        .align(if (checked) Alignment.CenterEnd else Alignment.CenterStart)
-        .size(26.dp)
-        .background(Color.White, RoundedCornerShape(13.dp)),
-    )
-  }
-}
-
-@Composable
-private fun GlassPrimaryButton(
-  focusRequester: FocusRequester,
-  onClick: () -> Unit,
-  onMoveDown: (() -> Unit)? = null,
-  onMoveUp: (() -> Unit)? = null,
-  text: String,
-  upFocusRequester: FocusRequester? = null,
-) {
-  var focused by remember { mutableStateOf(false) }
-  Box(
-    modifier = Modifier
-      .fillMaxWidth()
-      .height(42.dp)
-      .focusProperties {
-        if (upFocusRequester != null) up = upFocusRequester
-      }
-      .focusRequester(focusRequester)
-      .onFocusChanged { focused = it.isFocused }
-      .onPreviewKeyEvent { event ->
-        when (event.key) {
-          Key.DirectionCenter, Key.Enter -> {
-            if (!shouldHandleTvActivation(event.type)) return@onPreviewKeyEvent false
-            onClick()
-            true
-          }
-          Key.DirectionUp -> {
-            if (!shouldHandleTvFocusMove(event.type)) return@onPreviewKeyEvent false
-            onMoveUp?.invoke()
-            onMoveUp != null
-          }
-          Key.DirectionDown -> {
-            if (!shouldHandleTvFocusMove(event.type)) return@onPreviewKeyEvent false
-            onMoveDown?.invoke()
-            onMoveDown != null
-          }
-          else -> false
-        }
-      }
-      .focusable()
-      .clickable { onClick() }
-      .background(
-        Brush.horizontalGradient(listOf(Color(0xFF337DFF), Color(0xFFBD57FF))),
-        RoundedCornerShape(10.dp),
-      )
-      .border(1.dp, if (focused) Color.White.copy(alpha = 0.8f) else Color.Transparent, RoundedCornerShape(10.dp)),
-    contentAlignment = Alignment.Center,
-  ) {
-    BasicText(text = text, style = TextStyle(color = Color.White, fontSize = 18.sp, fontWeight = FontWeight.Medium))
-  }
-}
-
-@Composable
-private fun SmallGlassLink(
-  focusRequester: FocusRequester? = null,
-  onClick: () -> Unit,
-  text: String,
-) {
-  var focused by remember { mutableStateOf(false) }
-  val baseModifier = Modifier
-    .height(34.dp)
-    .onFocusChanged { focused = it.isFocused }
-    .onPreviewKeyEvent { event ->
-      when (event.key) {
-        Key.DirectionCenter, Key.Enter -> {
-          if (!shouldHandleTvActivation(event.type)) return@onPreviewKeyEvent false
-          onClick()
-          true
-        }
-        else -> false
-      }
-    }
-    .clickable { onClick() }
-    .background(Color.White.copy(alpha = 0.10f), RoundedCornerShape(17.dp))
-    .border(1.dp, if (focused) Color.White.copy(alpha = 0.75f) else Color.Transparent, RoundedCornerShape(17.dp))
-    .padding(horizontal = 18.dp)
-  Box(
-    modifier = if (focusRequester != null) {
-      baseModifier.focusRequester(focusRequester).focusable()
-    } else {
-      baseModifier
-    },
-    contentAlignment = Alignment.Center,
-  ) {
-    BasicText(text = text, style = TextStyle(color = Color(0xDDE9E8F7), fontSize = 13.sp))
-  }
-}
-
-@Composable
-private fun TvPanel(modifier: Modifier = Modifier, content: @Composable ColumnScope.() -> Unit) {
-  Column(
-    modifier = modifier
-      .background(panel, RoundedCornerShape(7.dp))
-      .border(1.dp, stroke, RoundedCornerShape(7.dp))
-      .padding(16.dp),
-    content = content,
-  )
-}
-
-@Composable
-private fun BrandBlock() {
-  Column {
-    BasicText(text = "Yesterday Once More", style = TextStyle(color = accent, fontSize = 24.sp, fontWeight = FontWeight.SemiBold))
-    Spacer(modifier = Modifier.height(6.dp))
-    BasicText(text = "Let memories return to the screen.", style = TextStyle(color = mutedText, fontSize = 13.sp))
-  }
-}
-
-@Composable
-private fun TopHint(text: String) {
-  Box(modifier = Modifier.fillMaxWidth()) {
-    BasicText(
-      modifier = Modifier.align(Alignment.TopEnd),
-      text = text,
-      style = TextStyle(color = softText, fontSize = 11.sp),
-    )
-  }
-}
-
-@Composable
-private fun AlbumCard(album: TvAlbum, onClick: () -> Unit, selected: Boolean) {
-  Box(
-    modifier = Modifier
-      .width(188.dp)
-      .height(270.dp)
-      .clickable(
-        enabled = isTouchActivationEnabled(TvTouchTarget.AlbumCard),
-        onClick = onClick,
-      )
-      .background(Color(0xC70B1114), RoundedCornerShape(8.dp))
-      .border(if (selected) 2.dp else 1.dp, if (selected) accent else Color.White.copy(alpha = 0.13f), RoundedCornerShape(8.dp))
-      .padding(14.dp),
-  ) {
-    Column(modifier = Modifier.fillMaxSize()) {
-      Box(
-        modifier = Modifier
-          .fillMaxWidth()
-          .height(148.dp)
-          .background(Color(0xFF1F2324), RoundedCornerShape(6.dp)),
-      ) {
-        AsyncImage(
-          model = ImageRequest.Builder(LocalContext.current).data(album.coverUrl).build(),
-          contentDescription = album.title,
-          contentScale = ContentScale.Crop,
-          modifier = Modifier.fillMaxSize(),
-        )
-      }
-      Spacer(modifier = Modifier.height(12.dp))
-      BasicText(
-        text = album.title,
-        style = TextStyle(color = warmText, fontSize = 19.sp, fontWeight = FontWeight.SemiBold),
-        maxLines = 1,
-        overflow = TextOverflow.Ellipsis,
-      )
-      Spacer(modifier = Modifier.height(6.dp))
-      if (album.updatedAt.isNotBlank()) {
-        BasicText(
-          text = album.updatedAt,
-          style = TextStyle(color = Color(0xCCFFF3DF), fontSize = 15.sp),
-          maxLines = 1,
-          overflow = TextOverflow.Ellipsis,
-        )
-        Spacer(modifier = Modifier.height(12.dp))
-      }
-      BasicText(text = "${album.photoCount} 张照片", style = TextStyle(color = mutedText, fontSize = 15.sp))
-    }
-    if (selected) {
-      Box(
-        modifier = Modifier
-          .align(Alignment.TopEnd)
-          .size(25.dp)
-          .background(accent, RoundedCornerShape(13.dp)),
-        contentAlignment = Alignment.Center,
-      ) {
-        BasicText(text = "✓", style = TextStyle(color = Color(0xFF1D1409), fontSize = 16.sp, fontWeight = FontWeight.Bold))
-      }
-    }
-  }
-}
-
-@Composable
-private fun HeroImage(imageLoader: ImageLoader, imageUrl: String, modifier: Modifier) {
-  Box(
-    modifier = modifier
-      .fillMaxHeight(0.82f)
-      .background(Color(0xFF1A1E20), RoundedCornerShape(7.dp))
-      .border(1.dp, stroke, RoundedCornerShape(7.dp)),
-  ) {
-    AsyncImage(
-      model = ImageRequest.Builder(LocalContext.current).data(imageUrl).build(),
-      imageLoader = imageLoader,
-      contentDescription = null,
-      contentScale = ContentScale.Crop,
-      modifier = Modifier.fillMaxSize().padding(1.dp),
-    )
-  }
-}
-
-@Composable
-private fun ThumbnailStrip(imageLoader: ImageLoader, items: List<TvPlaylistItem>, currentIndex: Int) {
-  Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-    items.take(7).forEachIndexed { index, item ->
-      Box(
-        modifier = Modifier
-          .width(82.dp)
-          .height(50.dp)
-          .background(panelSoft, RoundedCornerShape(4.dp))
-          .border(if (index == currentIndex) 2.dp else 1.dp, if (index == currentIndex) accent else stroke, RoundedCornerShape(4.dp)),
-      ) {
-        AsyncImage(
-          model = ImageRequest.Builder(LocalContext.current).data(item.displayImageUrl).build(),
-          imageLoader = imageLoader,
-          contentDescription = item.captionTitle,
-          contentScale = ContentScale.Crop,
-          modifier = Modifier.fillMaxSize().padding(1.dp),
-        )
-      }
-    }
-  }
-}
-
-@Composable
-private fun QueueCard(
-  imageLoader: ImageLoader,
-  item: TvPlaylistItem,
-  index: Int,
-  onClick: () -> Unit,
-  selected: Boolean,
-) {
-  Column(
-    modifier = Modifier
-      .width(150.dp)
-      .clickable(
-        enabled = isTouchActivationEnabled(TvTouchTarget.QueueCard),
-        onClick = onClick,
+      keyboardOptions = androidx.compose.foundation.text.KeyboardOptions(
+        keyboardType = keyboardType,
+        imeAction = androidx.compose.ui.text.input.ImeAction.Next,
       ),
-  ) {
-    Box(
-      modifier = Modifier
-        .fillMaxWidth()
-        .height(170.dp)
-        .background(panelSoft, RoundedCornerShape(6.dp))
-        .border(if (selected) 2.dp else 1.dp, if (selected) accent else stroke, RoundedCornerShape(6.dp)),
-    ) {
-      AsyncImage(
-        model = ImageRequest.Builder(LocalContext.current).data(item.displayImageUrl).build(),
-        imageLoader = imageLoader,
-        contentDescription = item.captionTitle,
-        contentScale = ContentScale.Crop,
-        modifier = Modifier.fillMaxSize().padding(1.dp),
-      )
-    }
-    Spacer(modifier = Modifier.height(8.dp))
-    BasicText(text = "${index + 1}. ${item.captionTitle}", style = TextStyle(color = warmText, fontSize = 12.sp))
-  }
-}
-
-@Composable
-private fun TvInputField(
-  downFocusRequester: FocusRequester? = null,
-  focusRequester: FocusRequester,
-  label: String,
-  leftFocusRequester: FocusRequester? = null,
-  onMoveLeft: (() -> Unit)? = null,
-  onMoveDown: (() -> Unit)? = null,
-  onMoveRight: (() -> Unit)? = null,
-  onMoveUp: (() -> Unit)? = null,
-  onValueChange: (String) -> Unit,
-  password: Boolean = false,
-  rightFocusRequester: FocusRequester? = null,
-  upFocusRequester: FocusRequester? = null,
-  value: String,
-) {
-  var focused by remember { mutableStateOf(false) }
-  var fieldValue by remember {
-    mutableStateOf(TextFieldValue(value, selection = TextRange(value.length)))
-  }
-  LaunchedEffect(value) {
-    if (value != fieldValue.text) {
-      fieldValue = TextFieldValue(value, selection = TextRange(value.length))
-    }
-  }
-  Column {
-    BasicText(text = label, style = TextStyle(color = mutedText, fontSize = 12.sp))
-    Spacer(modifier = Modifier.height(5.dp))
-    BasicTextField(
-      value = fieldValue,
-      onValueChange = {
-        fieldValue = it
-        if (it.text != value) onValueChange(it.text)
-      },
-      singleLine = true,
-      textStyle = TextStyle(color = warmText, fontSize = 14.sp),
-      visualTransformation = if (password) PasswordVisualTransformation() else VisualTransformation.None,
-      modifier = Modifier
-        .fillMaxWidth()
-        .height(38.dp)
-        .focusProperties {
-          if (downFocusRequester != null) down = downFocusRequester
-          if (leftFocusRequester != null) left = leftFocusRequester
-          if (rightFocusRequester != null) right = rightFocusRequester
-          if (upFocusRequester != null) up = upFocusRequester
-        }
+      keyboardActions = androidx.compose.foundation.text.KeyboardActions(onNext = { down.requestFocus() }),
+      textStyle = TextStyle(color = Color.White, fontSize = 16.sp, fontWeight = FontWeight.Medium),
+      cursorBrush = androidx.compose.ui.graphics.SolidColor(Color.White),
+      visualTransformation = if (masked) PasswordVisualTransformation() else VisualTransformation.None,
+      modifier = Modifier.weight(1f)
         .focusRequester(focusRequester)
-        .border(1.dp, if (focused) accent else stroke, RoundedCornerShape(6.dp))
-        .background(Color(0x6610181E), RoundedCornerShape(6.dp))
-        .onFocusChanged { focused = it.isFocused }
-        .onPreviewKeyEvent { event ->
-          if (event.type != KeyEventType.KeyUp) return@onPreviewKeyEvent false
-          when (event.key) {
-            Key.DirectionDown -> {
-              onMoveDown?.invoke()
-              onMoveDown != null
-            }
-            Key.DirectionUp -> {
-              onMoveUp?.invoke()
-              onMoveUp != null
-            }
-            else -> false
+        .onFocusChanged { focused = it.isFocused },
+      decorationBox = { input ->
+        Box(contentAlignment = Alignment.CenterStart) {
+          if (fieldValue.text.isEmpty()) {
+            BasicText(
+              text = placeholder,
+              style = TextStyle(color = Color.White.copy(alpha = 0.68f), fontSize = 15.sp),
+              maxLines = 1,
+              overflow = TextOverflow.Ellipsis,
+            )
           }
-        }
-        .padding(horizontal = 12.dp, vertical = 8.dp),
-    )
-  }
-}
-
-@Composable
-private fun TvButton(
-  enabled: Boolean,
-  focusRequester: FocusRequester,
-  label: String,
-  leftFocusRequester: FocusRequester? = null,
-  onClick: () -> Unit,
-  onMoveLeft: (() -> Unit)? = null,
-  onMoveRight: (() -> Unit)? = null,
-  onMoveUp: (() -> Unit)? = null,
-  rightFocusRequester: FocusRequester? = null,
-  upFocusRequester: FocusRequester? = null,
-) {
-  var focused by remember { mutableStateOf(false) }
-
-  Button(
-    enabled = enabled,
-    modifier = Modifier
-      .width(112.dp)
-      .height(38.dp)
-      .clickable(
-        enabled = enabled && isTouchActivationEnabled(TvTouchTarget.LoginButton),
-        onClick = onClick,
-      )
-      .focusProperties {
-        if (leftFocusRequester != null) left = leftFocusRequester
-        if (rightFocusRequester != null) right = rightFocusRequester
-        if (upFocusRequester != null) up = upFocusRequester
-      }
-      .focusRequester(focusRequester)
-      .onFocusChanged { focused = it.isFocused }
-      .onPreviewKeyEvent { event ->
-        if (event.type != KeyEventType.KeyUp) return@onPreviewKeyEvent false
-        when (event.key) {
-          Key.DirectionLeft -> {
-            onMoveLeft?.invoke()
-            onMoveLeft != null
-          }
-          Key.DirectionRight -> {
-            onMoveRight?.invoke()
-            onMoveRight != null
-          }
-          Key.DirectionUp -> {
-            onMoveUp?.invoke()
-            onMoveUp != null
-          }
-          else -> false
+          input()
         }
       },
-    onClick = onClick,
-  ) {
-    Text(text = label, fontSize = 13.sp)
-  }
-}
-
-@Composable
-private fun TvOverlayStatus(modifier: Modifier, title: String, detail: String) {
-  Column(
-    modifier = modifier
-      .background(Color(0xC9000000), RoundedCornerShape(8.dp))
-      .padding(horizontal = 28.dp, vertical = 20.dp),
-    horizontalAlignment = Alignment.CenterHorizontally,
-  ) {
-    BasicText(text = title, style = TextStyle(color = warmText, fontSize = 20.sp, fontWeight = FontWeight.SemiBold))
-    if (detail.isNotBlank()) {
-      Spacer(modifier = Modifier.height(8.dp))
-      BasicText(text = detail, style = TextStyle(color = mutedText, fontSize = 14.sp))
-    }
-  }
-}
-
-@Composable
-private fun RecentAddress(address: String) {
-  BasicText(text = "• $address", style = TextStyle(color = mutedText, fontSize = 11.sp))
-  Spacer(modifier = Modifier.height(5.dp))
-}
-
-@Composable
-private fun SmallLink(text: String, onOpen: () -> Unit) {
-  BasicText(text = "• $text", style = TextStyle(color = softText, fontSize = 11.sp))
-}
-
-@Composable
-private fun InfoRow(label: String, value: String) {
-  Row(modifier = Modifier.fillMaxWidth().padding(vertical = 5.dp), horizontalArrangement = Arrangement.SpaceBetween) {
-    BasicText(text = label, style = TextStyle(color = mutedText, fontSize = 13.sp))
-    BasicText(text = value, style = TextStyle(color = warmText, fontSize = 13.sp))
-  }
-}
-
-@Composable
-private fun SettingRow(label: String, value: String) {
-  Row(
-    modifier = Modifier
-      .fillMaxWidth()
-      .background(Color(0x5510181E), RoundedCornerShape(4.dp))
-      .padding(horizontal = 12.dp, vertical = 8.dp),
-    horizontalArrangement = Arrangement.SpaceBetween,
-  ) {
-    BasicText(text = label, style = TextStyle(color = mutedText, fontSize = 13.sp))
-    BasicText(text = value, style = TextStyle(color = warmText, fontSize = 13.sp))
-  }
-  Spacer(modifier = Modifier.height(6.dp))
-}
-
-@Composable
-private fun MenuRow(label: String, selected: Boolean) {
-  Box(
-    modifier = Modifier
-      .fillMaxWidth()
-      .background(if (selected) Color(0x33D69A45) else Color.Transparent, RoundedCornerShape(4.dp))
-      .padding(horizontal = 12.dp, vertical = 9.dp),
-  ) {
-    BasicText(text = label, style = TextStyle(color = if (selected) warmText else mutedText, fontSize = 13.sp))
-  }
-}
-
-@Composable
-private fun AmberButtonLabel(text: String) {
-  Box(
-    modifier = Modifier
-      .width(140.dp)
-      .height(36.dp)
-      .background(accent, RoundedCornerShape(5.dp)),
-    contentAlignment = Alignment.Center,
-  ) {
-    BasicText(text = text, style = TextStyle(color = Color(0xFF241609), fontSize = 13.sp, fontWeight = FontWeight.SemiBold))
-  }
-}
-
-@Composable
-private fun DarkButtonLabel(text: String) {
-  Box(
-    modifier = Modifier
-      .width(140.dp)
-      .height(34.dp)
-      .background(Color(0x9910181E), RoundedCornerShape(5.dp))
-      .border(1.dp, stroke, RoundedCornerShape(5.dp)),
-    contentAlignment = Alignment.Center,
-  ) {
-    BasicText(text = text, style = TextStyle(color = mutedText, fontSize = 12.sp))
-  }
-}
-
-@Composable
-private fun HelpRow(text: String) {
-  Box(
-    modifier = Modifier
-      .fillMaxWidth()
-      .background(Color(0x5510181E), RoundedCornerShape(4.dp))
-      .padding(horizontal = 12.dp, vertical = 9.dp),
-  ) {
-    BasicText(text = text, style = TextStyle(color = mutedText, fontSize = 13.sp))
-  }
-  Spacer(modifier = Modifier.height(7.dp))
-}
-
-@Composable
-private fun FooterNav(text: String) {
-  BasicText(text = text, style = TextStyle(color = softText, fontSize = 12.sp))
-}
-
-@Composable
-private fun FakeQr() {
-  Column(
-    modifier = Modifier
-      .size(132.dp)
-      .background(Color(0xFFF7F1E4), RoundedCornerShape(4.dp))
-      .padding(8.dp),
-    verticalArrangement = Arrangement.SpaceBetween,
-  ) {
-    for (row in 0 until 7) {
-      Row(horizontalArrangement = Arrangement.SpaceBetween, modifier = Modifier.fillMaxWidth()) {
-        for (col in 0 until 7) {
-          val dark = (row + col) % 2 == 0 || row in listOf(0, 6) || col in listOf(0, 6)
-          Box(modifier = Modifier.size(10.dp).background(if (dark) Color.Black else Color.White))
-        }
-      }
-    }
+    )
   }
 }
 
@@ -2675,41 +1740,15 @@ private fun ProgressBar(progress: Int) {
   }
 }
 
-private fun buildAlbums(items: List<TvPlaylistItem>): List<TvAlbum> {
-  return items
-    .groupBy { it.albumName.ifBlank { "家庭时光" } }
-    .entries
-    .mapIndexed { index, entry ->
-      val albumItems = entry.value
-      val first = albumItems.first()
-      TvAlbum(
-        albumId = first.albumId.ifBlank { entry.key },
-        coverUrl = first.displayImageUrl,
-        description = when (index) {
-          0 -> "Family memories"
-          1 -> "Travel and smiles"
-          else -> "Old photos"
-        },
-        items = albumItems,
-        photoCount = albumItems.size,
-        sceneCount = albumItems.map { it.location }.filter { it.isNotBlank() }.distinct().size.coerceAtLeast(1),
-        title = entry.key,
-        updatedAt = albumItems.maxOfOrNull { it.takenAt } ?: "2024-05-20",
-      )
-    }
-}
-
 private enum class TvAppScreen {
   Login,
   Connecting,
   AlbumSelection,
-  AlbumDetail,
   Player,
   Settings,
   Queue,
   SystemInfo,
-  ScanProgress,
-  ScanDone,
+
   Disconnected,
   Help,
   EmptyAlbums,
@@ -2738,12 +1777,12 @@ data class TvEmptyStateCopy(
 fun emptyStateCopy(kind: TvEmptyStateKind): TvEmptyStateCopy =
   when (kind) {
     TvEmptyStateKind.Albums -> TvEmptyStateCopy(
-      title = "暂无图包",
-      description = "还没有创建任何可播放的图包",
+      title = "暂无可用相册",
+      description = "请在后台的「设备中心」为这台电视授权播放相册，再选择重试。",
     )
     TvEmptyStateKind.Playlist -> TvEmptyStateCopy(
       title = "播放列表为空",
-      description = "当前图包还没有可播放的照片",
+      description = "请在后台的「播放相册」检查入选照片和播放条件，或返回选择其他相册。",
     )
   }
 
@@ -2770,12 +1809,6 @@ fun isTouchActivationEnabled(target: TvTouchTarget): Boolean =
     TvTouchTarget.ScanDone -> true
   }
 
-private enum class TvImageLoadState {
-  Loading,
-  Ready,
-  Error,
-}
-
 data class TvAlbum(
   val albumId: String,
   val coverUrl: String,
@@ -2787,34 +1820,36 @@ data class TvAlbum(
   val updatedAt: String,
 )
 
+// A playback album may contain photos from several source albums.
+internal fun TvAlbum.playbackItems(): List<TvPlaylistItem> = items.map { it.copy(albumId = albumId, albumName = title) }
+
 data class DeviceLoginResult(
   val ok: Boolean,
   val deviceToken: String = "",
   val message: String,
 )
 
-private data class PlaylistLoadResult(
-  val ok: Boolean,
-  val items: List<TvPlaylistItem> = emptyList(),
-  val message: String,
-)
-
-private data class AlbumListLoadResult(
+internal data class AlbumListLoadResult(
   val ok: Boolean,
   val albums: List<TvAlbum> = emptyList(),
   val message: String,
+  val statusCode: Int = 0,
 )
 
-private data class AlbumDetailLoadResult(
+internal data class AlbumDetailLoadResult(
   val ok: Boolean,
   val album: TvAlbum? = null,
   val message: String,
+  val statusCode: Int = 0,
 )
 
 private data class PlayRecordResult(
   val ok: Boolean,
   val message: String,
+  val statusCode: Int = 0,
 )
+
+data class TvPosterCopy(val style: String, val title: String, val line: String)
 
 data class TvPlaylistItem(
   val aiComment: String,
@@ -2850,7 +1885,27 @@ data class TvPlaylistItem(
   val topMetaLocation: String,
   val topMetaTime: String,
   val topMetaWeather: String,
+  val compositionHint: TvCompositionHint? = null,
+  val originalImageUrl: String = displayImageUrl,
+  val posterImageUrl: String = "",
+  val posterText: String = "",
+  val posterCopy: TvPosterCopy? = null,
+  val dateLabel: String = "",
+  val capturePlace: String = "",
 ) {
+  val silent: Boolean get() = posterCopy?.style == "silent"
+  val playbackDate: String
+    get() = when {
+      silent -> ""
+      posterCopy != null -> dateLabel
+      else -> topMetaTime.ifEmpty { takenAt }
+    }
+  val playbackPlace: String
+    get() = when {
+      silent -> ""
+      posterCopy != null -> capturePlace
+      else -> listOf(topMetaLocation.ifEmpty { location }, topMetaWeather).filter { it.isNotEmpty() }.joinToString(" / ")
+    }
   val metaLine: String
     get() = listOf(albumName, takenAt, location)
       .filter { it.isNotBlank() }
@@ -2899,6 +1954,11 @@ data class TvNarrationVariant(
   val sceneDescription: String,
 )
 
+data class TvCompositionHint(
+  val textRegions: List<TvSafeArea>,
+  val protectedRegions: List<TvSafeArea>,
+)
+
 suspend fun loginDevice(
   serverUrl: String,
   username: String,
@@ -2941,48 +2001,7 @@ suspend fun loginDevice(
   }
 }
 
-private suspend fun fetchPlaylist(
-  serverUrl: String,
-  deviceToken: String,
-  httpClient: OkHttpClient,
-): PlaylistLoadResult = withContext(Dispatchers.IO) {
-  val apiBase = normalizeApiBase(serverUrl)
-
-  try {
-    val request = Request.Builder()
-      .url("$apiBase/device/playlist")
-      .header("Authorization", "Bearer $deviceToken")
-      .header("X-Device-Token", deviceToken)
-      .get()
-      .build()
-
-    httpClient.newCall(request).execute().use { response ->
-      if (!response.isSuccessful) {
-        return@withContext PlaylistLoadResult(false, message = "Playlist fetch failed: ${response.code}")
-      }
-
-      val json = JSONObject(response.body?.string().orEmpty())
-      val itemsJson = json.optJSONArray("items")
-      val items = mutableListOf<TvPlaylistItem>()
-      if (itemsJson != null) {
-        for (index in 0 until itemsJson.length()) {
-          val itemJson = itemsJson.optJSONObject(index) ?: continue
-          items.add(parsePlaylistItem(apiBase, itemJson))
-        }
-      }
-
-      PlaylistLoadResult(
-        ok = true,
-        items = items,
-        message = if (items.isNotEmpty()) "Playlist loaded: ${items.size} photos" else "Playlist is empty",
-      )
-    }
-  } catch (error: Exception) {
-    PlaylistLoadResult(false, message = "Playlist fetch error: ${error.message ?: "unknown error"}")
-  }
-}
-
-private suspend fun fetchAlbums(
+internal suspend fun fetchAlbums(
   serverUrl: String,
   deviceToken: String,
   httpClient: OkHttpClient,
@@ -2999,7 +2018,7 @@ private suspend fun fetchAlbums(
 
     httpClient.newCall(request).execute().use { response ->
       if (!response.isSuccessful) {
-        return@withContext AlbumListLoadResult(false, message = "Album list fetch failed: ${response.code}")
+        return@withContext AlbumListLoadResult(false, message = "Album list fetch failed: ${response.code}", statusCode = response.code)
       }
 
       val albums = parseAlbumListJson(JSONObject(response.body?.string().orEmpty()), apiBase)
@@ -3014,7 +2033,7 @@ private suspend fun fetchAlbums(
   }
 }
 
-private suspend fun fetchAlbumDetail(
+internal suspend fun fetchAlbumDetail(
   serverUrl: String,
   deviceToken: String,
   albumId: String,
@@ -3032,7 +2051,7 @@ private suspend fun fetchAlbumDetail(
 
     httpClient.newCall(request).execute().use { response ->
       if (!response.isSuccessful) {
-        return@withContext AlbumDetailLoadResult(false, message = "Album detail fetch failed: ${response.code}")
+        return@withContext AlbumDetailLoadResult(false, message = "Album detail fetch failed: ${response.code}", statusCode = response.code)
       }
 
       val album = parseAlbumDetailJson(JSONObject(response.body?.string().orEmpty()), apiBase)
@@ -3073,9 +2092,9 @@ private suspend fun reportPlayRecord(
 
     httpClient.newCall(request).execute().use { response ->
       if (response.isSuccessful) {
-        PlayRecordResult(true, "播放记录已上报：${item.photoId}")
+        PlayRecordResult(true, "")
       } else {
-        PlayRecordResult(false, "Play record failed: ${response.code}")
+        PlayRecordResult(false, "Play record failed: ${response.code}", statusCode = response.code)
       }
     }
   } catch (error: Exception) {
@@ -3134,8 +2153,36 @@ private fun parsePlaylistItems(apiBase: String, itemsJson: JSONArray?): List<TvP
   return items
 }
 
+private val posterPath = Regex("""/api/photos/([A-Za-z0-9_-]+)/poster/[0-9a-f]{64}\.jpg""")
+
+internal fun TvPlaylistItem.posterChanged(updated: TvPlaylistItem): Boolean =
+  posterImageUrl.substringBefore('?') != updated.posterImageUrl.substringBefore('?') || posterText != updated.posterText
+
+private fun parsePosterCopy(copy: JSONObject?, ai: JSONObject?): TvPosterCopy? {
+  if (copy == null || ai == null || ai.optBoolean("locked")) return null
+  val title = copy.opt("title") as? String ?: return null
+  val line = copy.opt("line") as? String ?: return null
+  val style = copy.optString("style")
+  val valid = when (style) {
+    "silent" -> title.isEmpty() && line.isEmpty()
+    "plain" -> title.isEmpty() && line.isNotBlank()
+    "vertical", "handwriting", "serif" -> (title.isEmpty() || title.isNotBlank()) && line.isNotBlank()
+    "playful" -> title.isNotBlank() && line.isNotBlank()
+    else -> false
+  }
+  if (!valid || ai.opt("comment") != listOf(title, line).filter { it.isNotEmpty() }.joinToString("\n")) return null
+  return TvPosterCopy(style, title, line)
+}
+
 fun parsePlaylistItem(apiBase: String, json: JSONObject): TvPlaylistItem {
   val ai = json.optJSONObject("ai")
+  val posterCopy = parsePosterCopy(json.optJSONObject("posterCopy"), ai)
+  val posterText = (json.opt("posterText") as? String).orEmpty()
+  val poster = (json.opt("posterImageUrl") as? String)?.takeIf {
+    ai?.optBoolean("locked") != true && (!json.has("posterCopy") || posterCopy != null) &&
+      (posterCopy?.style != "silent" || posterText.isBlank()) &&
+      posterPath.matchEntire(it.substringBefore('?'))?.groupValues?.get(1) == json.optString("photoId")
+  }
   val caption = json.optJSONObject("caption")
   val display = json.optJSONObject("display")
   val layout = json.optJSONObject("layout")
@@ -3167,15 +2214,15 @@ fun parsePlaylistItem(apiBase: String, json: JSONObject): TvPlaylistItem {
     albumName = json.optString("albumName"),
     animationTemplateId = animationTemplateId,
     captionStyle = captionStyle,
-    captionText = caption?.optString("text").orEmpty(),
-    captionTitle = caption?.optString("title").orEmpty().ifBlank {
+    captionText = posterCopy?.line ?: caption?.optString("text").orEmpty(),
+    captionTitle = posterCopy?.title ?: caption?.optString("title").orEmpty().ifBlank {
       json.optString("photoId", "Untitled photo")
     },
     displayTemplateId = display?.optString("templateId").orEmpty(),
     displayImageUrl = resolveApiUrl(apiBase, displayImageUrl),
     backgroundImageUrl = resolveApiUrl(apiBase, backgroundImageUrl),
     durationMs = json.optLong("durationMs", 12_000L),
-    aiImageUrl = resolveApiUrl(apiBase, display?.optString("aiImageUrl").orEmpty()),
+    aiImageUrl = (display?.opt("aiImageUrl") as? String)?.takeIf { it.isNotBlank() }?.let { resolveApiUrl(apiBase, it) }.orEmpty(),
     fontStyle = display?.optString("fontStyle").orEmpty().ifBlank { "sans-serif" },
     fontWeight = display?.optString("fontWeight").orEmpty().ifBlank { "regular" },
     layoutTemplateId = layoutTemplateId,
@@ -3184,7 +2231,7 @@ fun parsePlaylistItem(apiBase: String, json: JSONObject): TvPlaylistItem {
     mediaHeight = media?.optInt("height", 0) ?: 0,
     mediaOrientation = media?.optString("orientation", "unknown") ?: "unknown",
     mediaWidth = media?.optInt("width", 0) ?: 0,
-    narrationVariants = parseNarrationVariants(json.optJSONArray("narrationVariants")),
+    narrationVariants = if (posterCopy == null) parseNarrationVariants(json.optJSONArray("narrationVariants")) else emptyList(),
     photoId = json.optString("photoId"),
     safeArea = parseSafeArea(layout?.optJSONObject("safeArea")),
     takenAt = json.optString("takenAt"),
@@ -3192,7 +2239,36 @@ fun parsePlaylistItem(apiBase: String, json: JSONObject): TvPlaylistItem {
     topMetaLocation = topMeta?.optString("location").orEmpty(),
     topMetaTime = topMeta?.optString("time").orEmpty(),
     topMetaWeather = topMeta?.optString("weather").orEmpty(),
+    compositionHint = parseCompositionHint(display?.optJSONObject("compositionHint")),
+    originalImageUrl = resolveApiUrl(apiBase, json.optString("imageUrl").ifBlank { displayImageUrl }),
+    posterImageUrl = poster?.let { resolveApiUrl(apiBase, it) }.orEmpty(),
+    posterText = if (poster != null) posterText.ifEmpty { if (posterCopy == null) "" else ai?.optString("comment").orEmpty() } else "",
+    posterCopy = posterCopy,
+    dateLabel = (json.opt("dateLabel") as? String).orEmpty(),
+    capturePlace = (json.opt("capturePlace") as? String).orEmpty(),
   )
+}
+
+internal fun parseCompositionHint(json: JSONObject?): TvCompositionHint? {
+  if (json == null) return null
+  fun regions(key: String, limit: Int): List<TvSafeArea> {
+    val values = json.optJSONArray(key) ?: return emptyList()
+    return buildList {
+      for (index in 0 until minOf(values.length(), limit)) {
+        val value = values.optJSONObject(index) ?: continue
+        val x = value.optDouble("x", Double.NaN)
+        val y = value.optDouble("y", Double.NaN)
+        val w = value.optDouble("w", Double.NaN)
+        val h = value.optDouble("h", Double.NaN)
+        if (!listOf(x, y, w, h).all { it.isFinite() }) continue
+        if (x < 0 || y < 0 || w <= 0 || h <= 0 || x + w > 1 || y + h > 1) continue
+        add(TvSafeArea(x.toFloat(), y.toFloat(), w.toFloat(), h.toFloat()))
+      }
+    }
+  }
+  val text = regions("textRegions", 3)
+  val protected = regions("protectedRegions", 8)
+  return if (text.isEmpty() && protected.isEmpty()) null else TvCompositionHint(text, protected)
 }
 
 private fun parseSafeArea(json: JSONObject?): TvSafeArea {
@@ -3295,9 +2371,13 @@ fun normalizeApiBase(serverUrl: String): String {
   return if (normalizedUrl.endsWith("/api")) normalizedUrl else "$normalizedUrl/api"
 }
 
-fun defaultServerUrl(): String {
-  return BuildConfig.WRJDYK_TV_DEFAULT_SERVER_URL.trim().ifBlank { fallbackServerUrl }
-}
+internal fun isDeviceAuthorizationFailure(statusCode: Int): Boolean = statusCode == 401 || statusCode == 403
+
+internal fun refreshedPhotoIndex(items: List<TvPlaylistItem>, currentPhotoId: String?): Int =
+  items.indexOfFirst { it.photoId == currentPhotoId }.coerceAtLeast(0)
+
+fun defaultServerUrl(): String =
+  BuildConfig.WRJDYK_TV_DEFAULT_SERVER_URL.ifBlank { fallbackServerUrl }
 
 fun preferredServerUrl(
   storedServerUrl: String?,
@@ -3321,7 +2401,11 @@ fun shouldAttemptStoredCredentialAutoLogin(
   username.trim().isNotBlank() &&
   password.trim().isNotBlank()
 
-fun firstPlayableAlbumIndex(albums: List<TvAlbum>): Int = albums.indexOfFirst { it.items.isNotEmpty() }
+fun firstPlayableAlbumIndex(albums: List<TvAlbum>): Int {
+  // Summary responses provide photoCount before the detailed playlist is fetched.
+  val loaded = albums.indexOfFirst { it.items.isNotEmpty() }
+  return if (loaded >= 0) loaded else albums.indexOfFirst { it.photoCount > 0 }
+}
 
 private fun isLegacyLocalBackendUrl(serverUrl: String): Boolean {
   val uri = try {
