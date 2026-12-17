@@ -31,8 +31,8 @@ android {
     applicationId 'com.wangrizhongxian.tv'
     minSdk 23
     targetSdk 35
-    versionCode 20
-    versionName '2.0.8'
+    versionCode 21
+    versionName '2.0.9'
     // Keep this a runtime field. Kotlin can otherwise inline a previous preview
     // URL into the next APK when only the Gradle property changes.
     buildConfigField 'String', 'WRJDYK_TV_DEFAULT_SERVER_URL', "\"${escapedTvDefaultServerUrl}\".trim()"

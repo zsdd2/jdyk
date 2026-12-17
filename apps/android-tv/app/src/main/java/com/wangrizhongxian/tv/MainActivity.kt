@@ -876,6 +876,11 @@ private fun TvMemoryApp() {
     }
   }
 
+  val queueIndices = if (screen == TvAppScreen.Player || screen == TvAppScreen.Queue) {
+    val mode = playbackPreferences.mode
+    playbackQueueIndices(activePlaylist, mode, renderCache.failures(mode))
+  } else emptyList()
+
   when (screen) {
     TvAppScreen.Login -> TvBackendLoginScreen(
       onConnect = { connectAndLoad() },
@@ -919,10 +924,10 @@ private fun TvMemoryApp() {
           it.photoId != item.photoId && it.playable(playbackPreferences.mode, renderCache.failures(playbackPreferences.mode))
         },
         offline = playbackOffline,
-        currentIndex = currentItemIndex,
+        displayIndex = queueIndices.indexOf(currentItemIndex),
         imageLoader = imageLoader,
         item = item,
-        itemCount = activePlaylist.size,
+        displayCount = queueIndices.size,
         items = activePlaylist,
         onAutoNext = { movePlayback(manual = false) },
         onBack = { screen = TvAppScreen.AlbumSelection },
@@ -967,22 +972,29 @@ private fun TvMemoryApp() {
       setSelectedIndex = { settingsIndex = it },
     )
 
-    TvAppScreen.Queue -> TvQueueScreen(
-      imageLoader = imageLoader,
-      items = activePlaylist,
-      playingIndex = currentItemIndex,
-      onBack = { screen = TvAppScreen.Player },
-      onConfirm = { index ->
-        if (index in activePlaylist.indices) {
-          currentItemIndex = index
-          selectedQueueIndex = index
-          visitNonce++
-          screen = TvAppScreen.Player
-        }
-      },
-      selectedIndex = selectedQueueIndex,
-      setSelectedIndex = { selectedQueueIndex = it },
-    )
+    TvAppScreen.Queue -> {
+      TvQueueScreen(
+        imageLoader = imageLoader,
+        items = queueIndices.map(activePlaylist::get),
+        playingIndex = queueIndices.indexOf(currentItemIndex),
+        staticPosters = playbackPreferences.mode == AlbumPlaybackMode.StaticPoster,
+        offline = playbackOffline,
+        previewsAuthorized = deviceToken.isNotBlank() && activeAlbum != null,
+        onBack = { screen = TvAppScreen.Player },
+        onConfirm = { index ->
+          queueIndices.getOrNull(index)?.let { playlistIndex ->
+            currentItemIndex = playlistIndex
+            selectedQueueIndex = playlistIndex
+            visitNonce++
+            screen = TvAppScreen.Player
+          }
+        },
+        selectedIndex = queueIndices.indexOf(selectedQueueIndex),
+        setSelectedIndex = { index ->
+          queueIndices.getOrNull(index)?.let { selectedQueueIndex = it }
+        },
+      )
+    }
 
     TvAppScreen.SystemInfo -> TvSystemInfoScreen(
       onCheckUpdate = { checkForAppUpdate(manual = true) },
@@ -1507,10 +1519,10 @@ private fun TvBackendLoginScreen(
 private fun TvPhotoPlayerScreen(
   autoplayEnabled: Boolean,
   offline: Boolean,
-  currentIndex: Int,
+  displayIndex: Int,
   imageLoader: ImageLoader,
   item: TvPlaylistItem,
-  itemCount: Int,
+  displayCount: Int,
   items: List<TvPlaylistItem>,
   onAutoNext: () -> Unit,
   onBack: () -> Unit,
@@ -1534,10 +1546,10 @@ private fun TvPhotoPlayerScreen(
     autoplayEnabled = autoplayEnabled,
     offline = offline,
     frequency = playbackPreferences.frequency,
-    currentIndex = currentIndex,
+    displayIndex = displayIndex,
     imageLoader = imageLoader,
     item = item,
-    itemCount = itemCount,
+    displayCount = displayCount,
     items = items,
     playbackSession = playbackSession,
     renderCache = renderCache,
@@ -1568,12 +1580,18 @@ private fun TvPhotoPlayerScreen(
 internal fun TvShell(
   backgroundImage: String? = null,
   imageLoader: ImageLoader? = null,
+  playbackOffline: Boolean? = null,
   content: @Composable BoxScope.() -> Unit,
 ) {
   Box(modifier = Modifier.fillMaxSize().background(deepBg)) {
     if (!backgroundImage.isNullOrBlank() && imageLoader != null) {
+      val context = LocalContext.current
+      val request = remember(context, backgroundImage, playbackOffline) {
+        if (playbackOffline == null) ImageRequest.Builder(context).data(backgroundImage).build()
+        else playbackThumbnailRequest(context, backgroundImage, playbackOffline)
+      }
       AsyncImage(
-        model = ImageRequest.Builder(LocalContext.current).data(backgroundImage).build(),
+        model = request,
         imageLoader = imageLoader,
         contentDescription = null,
         contentScale = ContentScale.Crop,

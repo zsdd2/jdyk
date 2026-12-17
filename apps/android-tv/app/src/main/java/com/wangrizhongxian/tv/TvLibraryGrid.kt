@@ -18,6 +18,7 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.key.*
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -38,7 +39,18 @@ internal fun moveLibraryCursor(index: Int, count: Int, columns: Int, key: Key): 
   return next.coerceIn(0, count - 1)
 }
 
-private data class LibraryTile(val image: String, val title: String, val note: String)
+internal fun TvPlaylistItem.queuePreviewUrl(staticPosters: Boolean, authorized: Boolean): String = when {
+  !authorized -> ""
+  staticPosters -> posterImageUrl
+  else -> displayImageUrl
+}
+
+private data class LibraryTile(
+  val image: String,
+  val title: String,
+  val note: String,
+  val imageScale: ContentScale = ContentScale.Crop,
+)
 private data class LibraryAction(val title: String, val run: () -> Unit)
 
 @Composable
@@ -66,18 +78,29 @@ internal fun TvAlbumSelectionScreen(
 
 @Composable
 internal fun TvQueueScreen(
-  imageLoader: ImageLoader, items: List<TvPlaylistItem>, selectedIndex: Int, playingIndex: Int,
+  imageLoader: ImageLoader, items: List<TvPlaylistItem>, selectedIndex: Int, playingIndex: Int, staticPosters: Boolean,
+  offline: Boolean, previewsAuthorized: Boolean,
   onBack: () -> Unit, setSelectedIndex: (Int) -> Unit, onConfirm: (Int) -> Unit,
 ) {
   TvLibraryGrid(
     title = "播放队列", imageLoader = imageLoader, count = items.size,
     selectedIndex = selectedIndex, setSelectedIndex = setSelectedIndex,
     onSelect = onConfirm, playingIndex = playingIndex,
-    actions = listOf(LibraryAction("定位当前", { setSelectedIndex(playingIndex) }), LibraryAction("返回播放", onBack)),
+    emptyHint = if (staticPosters) "暂无可播放海报" else "",
+    playbackOffline = offline,
+    actions = buildList {
+      if (playingIndex in items.indices) add(LibraryAction("定位当前") { setSelectedIndex(playingIndex) })
+      add(LibraryAction("返回播放", onBack))
+    },
     tile = { i ->
       val item = items[i]
       val title = listOf(item.captionTitle, item.capturePlace, item.playbackDate).firstOrNull { it.isNotBlank() }
-      LibraryTile(item.displayImageUrl, title.orEmpty(), if (i == playingIndex) "播放中" else "第 ${i + 1} 张")
+      LibraryTile(
+        image = item.queuePreviewUrl(staticPosters, previewsAuthorized),
+        title = title.orEmpty(),
+        note = if (i == playingIndex) "播放中" else "第 ${i + 1} 张",
+        imageScale = if (staticPosters) ContentScale.Fit else ContentScale.Crop,
+      )
     },
   )
 }
@@ -85,7 +108,9 @@ internal fun TvQueueScreen(
 @Composable
 private fun TvLibraryGrid(
   title: String, imageLoader: ImageLoader, count: Int, selectedIndex: Int, setSelectedIndex: (Int) -> Unit,
-  onSelect: (Int) -> Unit, actions: List<LibraryAction>, playingIndex: Int? = null, tile: (Int) -> LibraryTile,
+  onSelect: (Int) -> Unit, actions: List<LibraryAction>, playingIndex: Int? = null, emptyHint: String = "",
+  playbackOffline: Boolean? = null,
+  tile: (Int) -> LibraryTile,
 ) {
   val focus = remember { FocusRequester() }
   var action by remember { mutableIntStateOf(-1) }
@@ -93,7 +118,7 @@ private fun TvLibraryGrid(
   val current = selectedIndex.coerceIn(0, (count - 1).coerceAtLeast(0))
   LaunchedEffect(Unit) { focus.requestFocusWhenReady() }
   val backdrop = if (count > 0) tile(playingIndex?.takeIf { it in 0 until count } ?: current).image else null
-  TvShell(backgroundImage = backdrop, imageLoader = imageLoader) {
+  TvShell(backgroundImage = backdrop, imageLoader = imageLoader, playbackOffline = playbackOffline) {
     BoxWithConstraints(Modifier.fillMaxSize()) {
       val compact = maxHeight < 450.dp || maxWidth < 720.dp
       val columns = when {
@@ -112,7 +137,7 @@ private fun TvLibraryGrid(
       }
       fun runAction(index: Int) {
         action = -1
-        actions[index].run()
+        actions.getOrNull(index)?.run?.invoke()
       }
       Column(
         Modifier.fillMaxSize().focusRequester(focus)
@@ -165,7 +190,7 @@ private fun TvLibraryGrid(
               val index = start + row * columns + col
               val slot = Modifier.weight(1f).fillMaxHeight()
               if (index < count) {
-                GridTile(slot, imageLoader, tile(index), action < 0 && current == index, compact) {
+                GridTile(slot, imageLoader, tile(index), action < 0 && current == index, compact, playbackOffline) {
                   select(index)
                   onSelect(index)
                 }
@@ -174,7 +199,12 @@ private fun TvLibraryGrid(
           }
         }
         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(gap)) {
-          val hint = if (action >= 0) "左右选择   确定执行   ↓ 返回列表" else if (compact) "方向键选择   确定播放" else "方向键选择     确定播放     菜单键打开操作"
+          val hint = when {
+            action >= 0 -> "左右选择   确定执行   ↓ 返回列表"
+            count == 0 && emptyHint.isNotBlank() -> emptyHint
+            compact -> "方向键选择   确定播放"
+            else -> "方向键选择     确定播放     菜单键打开操作"
+          }
           BasicText(hint, Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis,
             style = TextStyle(color = mutedText, fontSize = if (compact) 13.sp else 16.sp))
           if (playingIndex == null && count > 0) {
@@ -182,7 +212,7 @@ private fun TvLibraryGrid(
               style = TextStyle(color = warmText, fontSize = if (compact) 14.sp else 17.sp))
           }
           if (start > 0) GridAction("上一页", false, compact) { select(start - capacity) }
-          BasicText("${if (count > 0) current + 1 else 0} / $count", style = TextStyle(color = warmText, fontSize = 16.sp))
+          BasicText(playbackPageLabel(current, count), style = TextStyle(color = warmText, fontSize = 16.sp))
           if (start + capacity < count) GridAction("下一页", false, compact) { select(start + capacity) }
         }
       }
@@ -202,14 +232,18 @@ private fun GridAction(label: String, active: Boolean, compact: Boolean, onClick
 @Composable
 private fun GridTile(
   modifier: Modifier, imageLoader: ImageLoader, item: LibraryTile, selected: Boolean,
-  compact: Boolean, onClick: () -> Unit,
+  compact: Boolean, playbackOffline: Boolean?, onClick: () -> Unit,
 ) {
   val shape = RoundedCornerShape(14.dp)
   Box(modifier.clip(shape).background(panel).border(if (selected) 4.dp else 1.dp, if (selected) accent else stroke, shape)
     .clickable(onClick = onClick)) {
     if (item.image.isNotBlank()) {
-      AsyncImage(model = item.image, imageLoader = imageLoader, contentDescription = null,
-        contentScale = ContentScale.Crop, modifier = Modifier.fillMaxSize())
+      val context = LocalContext.current
+      val model = remember(context, item.image, playbackOffline) {
+        if (playbackOffline == null) item.image else playbackThumbnailRequest(context, item.image, playbackOffline)
+      }
+      AsyncImage(model = model, imageLoader = imageLoader, contentDescription = null,
+        contentScale = item.imageScale, modifier = Modifier.fillMaxSize())
     }
     Row(
       Modifier.fillMaxWidth().align(Alignment.BottomCenter)

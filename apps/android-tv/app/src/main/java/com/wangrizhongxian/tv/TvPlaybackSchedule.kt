@@ -48,6 +48,13 @@ internal val TvPlaylistItem.hasPoster: Boolean get() = posterReady != false && p
 internal fun TvPlaylistItem.playable(mode: AlbumPlaybackMode, failed: Set<String>): Boolean =
   if (mode == AlbumPlaybackMode.StaticPoster) hasPoster && posterKey !in failed else photoId !in failed
 
+internal fun playbackQueueIndices(items: List<TvPlaylistItem>, mode: AlbumPlaybackMode, failed: Set<String>): List<Int> =
+  if (mode == AlbumPlaybackMode.StaticPoster) items.indices.filter { items[it].playable(mode, failed) }
+  else items.indices.toList()
+
+internal fun playbackPageLabel(index: Int, count: Int): String =
+  "${if (index in 0 until count) index + 1 else 0} / $count"
+
 internal fun playbackStartIndex(
   items: List<TvPlaylistItem>,
   preferences: TvPlaybackPreferences,

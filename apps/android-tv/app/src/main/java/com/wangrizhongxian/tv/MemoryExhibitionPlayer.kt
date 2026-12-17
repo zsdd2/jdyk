@@ -44,6 +44,7 @@ import coil3.ImageLoader
 import coil3.BitmapImage
 import coil3.compose.AsyncImage
 import coil3.compose.asPainter
+import coil3.request.ErrorResult
 import coil3.request.SuccessResult
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.async
@@ -93,11 +94,15 @@ internal class AlbumRenderCache {
   var currentElapsed: Long = 0
   var paused: Boolean = false
   val failedPhotos = mutableSetOf<String>()
-  val failedPosters = mutableSetOf<String>()
+  var failedPosters by mutableStateOf<Set<String>>(emptySet())
+    private set
   fun failures(mode: AlbumPlaybackMode) = if (mode == AlbumPlaybackMode.StaticPoster) failedPosters else failedPhotos
+  fun markPosterFailed(key: String) {
+    failedPosters += key
+  }
   fun resetFailures() {
     failedPhotos.clear()
-    failedPosters.clear()
+    failedPosters = emptySet()
   }
   fun clear(keepFailures: Boolean = false) {
     still = null
@@ -115,10 +120,10 @@ internal fun MemoryExhibitionPlayer(
   autoplayEnabled: Boolean,
   offline: Boolean,
   frequency: TvPlaybackFrequency,
-  currentIndex: Int,
+  displayIndex: Int,
   imageLoader: ImageLoader,
   item: TvPlaylistItem,
-  itemCount: Int,
+  displayCount: Int,
   items: List<TvPlaylistItem>,
   playbackSessionSeed: Int,
   playbackSession: AlbumPlaybackSession,
@@ -246,7 +251,16 @@ internal fun MemoryExhibitionPlayer(
         fun stillRequest(url: String) = playbackImageRequest(context, url, 1920, 1080, offline)
         val url = stillUrl(currentItem)
         val image = try {
-          val result = url?.let { withTimeoutOrNull(if (original) 10_000 else 4_000) { imageLoader.execute(stillRequest(it)) } }
+          suspend fun fetchStill(path: String, timeout: Long) =
+            withTimeoutOrNull(timeout) { imageLoader.execute(stillRequest(path)) }
+          var result = url?.let { fetchStill(it, if (original) 10_000 else 4_000) }
+          val transientFailure = result == null ||
+            (result as? ErrorResult)?.throwable?.let(::isTransientPosterDownloadError) == true
+          if (url != null && strictPoster && !offline && transientFailure) {
+            delay(250)
+            if (identity != playbackSession.currentIdentity || item.photoId !in currentAuthorized) return@LaunchedEffect
+            result = stillUrl(currentItem)?.let { fetchStill(it, 10_000) }
+          }
           ((result as? SuccessResult)?.image as? BitmapImage)?.bitmap
         } catch (cancelled: CancellationException) { throw cancelled } catch (_: Exception) { null }
         if (identity != playbackSession.currentIdentity || item.photoId !in currentAuthorized) return@LaunchedEffect
@@ -262,8 +276,12 @@ internal fun MemoryExhibitionPlayer(
           if (BuildConfig.DEBUG) Log.d("AlbumPlayback", "ready photo=${identity.photoId} visit=${identity.nonce} mode=$playbackMode duration=$intervalMillis reference=false")
           if (!offline && frequency != TvPlaybackFrequency.Fixed) {
             val tomorrow = shanghaiPlaybackDate(System.currentTimeMillis() + 86_400_000L)
-            val next = if (frequency == TvPlaybackFrequency.Daily) source.firstOrNull { it.slotOn(tomorrow) == 0 }
-              else neighbors.firstOrNull { stillUrl(it) != null }
+            val next = when {
+              frequency == TvPlaybackFrequency.Daily -> source.firstOrNull { it.slotOn(tomorrow) == 0 }
+              original -> neighbors.firstOrNull { stillUrl(it) != null }
+              else -> playbackStepIndex(source, index, TvPlaybackPreferences(mode = AlbumPlaybackMode.StaticPoster),
+                renderCache.failedPosters)?.let(source::get)
+            }
             next?.takeIf { it.photoId != identity.photoId && it.photoId in currentAuthorized }
               ?.let(::stillUrl)?.let { imageLoader.enqueue(stillRequest(it)) }
           }
@@ -271,7 +289,7 @@ internal fun MemoryExhibitionPlayer(
         }
         if (strictPoster || original) {
           if (strictPoster) {
-            if (url != null) renderCache.failedPosters.add(snapshot.posterKey)
+            if (url != null) renderCache.markPosterFailed(snapshot.posterKey)
           } else renderCache.failedPhotos.add(identity.photoId)
           renderCache.still = null
           loadFailed = true
@@ -350,7 +368,7 @@ internal fun MemoryExhibitionPlayer(
       renderCache.previousElapsed = renderCache.currentElapsed
       renderCache.currentElapsed = 0
       renderCache.current = AlbumRenderedScene(identity, photos, measured, selectedTheme, selectedMode, reducedMotion,
-        entryMillis = if (reducedMotion || isPaused) 0 else 900, photoIndex = currentIndex, photoCount = itemCount,
+        entryMillis = if (reducedMotion || isPaused) 0 else 900, photoIndex = displayIndex, photoCount = displayCount,
         background = background, textBackground = textBackground, textRasters = textRasters, referenceAssets = referenceAssets, viewport = viewport)
       elapsed = 0
       renderCache.failedPhotos.remove(identity.photoId)
@@ -419,7 +437,8 @@ internal fun MemoryExhibitionPlayer(
         modifier = Modifier.fillMaxSize(),
       )
     }
-    val pageLabel = scene?.let { "${it.photoIndex + 1} / ${it.photoCount}" } ?: "${currentIndex + 1} / $itemCount"
+    val pageLabel = scene?.let { playbackPageLabel(it.photoIndex, it.photoCount) }
+      ?: playbackPageLabel(displayIndex, displayCount)
     val statusLabel = if (paused) "已暂停 · 确定继续    $pageLabel" else pageLabel
     Canvas(Modifier.fillMaxSize().semantics {
       contentDescription = "照片 $statusLabel" + if (textVisible) "\n${scene?.referenceAssets?.readingText ?: scene?.layout?.copy?.readingText ?: snapshot.posterText}" else ""

@@ -1,9 +1,12 @@
 package com.wangrizhongxian.tv
 
 import android.content.Context
+import coil3.network.HttpException
 import coil3.request.CachePolicy
 import coil3.request.ImageRequest
 import coil3.request.allowHardware
+import java.net.ConnectException
+import java.net.SocketTimeoutException
 import java.net.URI
 import java.net.URLDecoder
 import java.security.MessageDigest
@@ -21,6 +24,7 @@ internal fun playbackImageRequest(
   width: Int,
   height: Int,
   offline: Boolean,
+  thumbnail: Boolean = false,
 ): ImageRequest {
   val key = playbackImageCacheKey(url)
   val safeWidth = width.coerceAtLeast(1)
@@ -29,12 +33,24 @@ internal fun playbackImageRequest(
     .data(url)
     .size(safeWidth, safeHeight)
     .allowHardware(false)
-    .memoryCacheKey("$key|${safeWidth}x$safeHeight")
+    .memoryCacheKey(playbackMemoryCacheKey(key, safeWidth, safeHeight, thumbnail))
     .diskCacheKey(key)
     .memoryCachePolicy(CachePolicy.ENABLED)
     .diskCachePolicy(if (offline) CachePolicy.READ_ONLY else CachePolicy.ENABLED)
     .networkCachePolicy(if (offline) CachePolicy.DISABLED else CachePolicy.ENABLED)
     .build()
+}
+
+internal fun playbackThumbnailRequest(context: Context, url: String, offline: Boolean): ImageRequest =
+  playbackImageRequest(context, url, width = 480, height = 270, offline = offline, thumbnail = true)
+
+internal fun playbackMemoryCacheKey(assetKey: String, width: Int, height: Int, thumbnail: Boolean): String =
+  "$assetKey|${width}x$height" + if (thumbnail) "|thumbnail" else ""
+
+internal fun isTransientPosterDownloadError(error: Throwable): Boolean = when (error) {
+  is ConnectException, is SocketTimeoutException -> true
+  is HttpException -> error.response.code in setOf(408, 500, 502, 503, 504)
+  else -> false
 }
 
 /**

@@ -81,6 +81,37 @@ class TvPlaybackScheduleTest {
     assertNull(playbackStepIndex(items.take(2), 0, settings, emptySet()))
   }
 
+  @Test fun posterQueueAndLoopReachEveryReadyPosterAcrossUnavailableRows() {
+    val items = (0 until 12).flatMap { number ->
+      listOf(
+        item("ready-$number", ""","posterReady":true"""),
+        item("pending-$number", ""","posterReady":false"""),
+        item("failed-$number"),
+      )
+    }
+    val failed = items.filter { it.photoId.startsWith("failed-") }.map { it.posterKey }.toSet()
+    val readyIndices = (0 until items.size step 3).toList()
+    assertEquals(readyIndices, playbackQueueIndices(items, poster.mode, failed))
+    assertEquals(items.indices.toList(), playbackQueueIndices(items, AlbumPlaybackMode.StaticOriginal, failed))
+
+    var index = playbackStartIndex(items, poster, day)
+    for ((displayIndex, readyIndex) in readyIndices.withIndex()) {
+      assertEquals(readyIndex, index)
+      assertEquals("${displayIndex + 1} / 12", playbackPageLabel(readyIndices.indexOf(index), readyIndices.size))
+      index = playbackStepIndex(items, index, poster, failed)!!
+    }
+    assertEquals(readyIndices.first(), index)
+    assertEquals(readyIndices.last(), playbackStepIndex(items, index, poster, failed, manual = true, previous = true))
+  }
+
+  @Test fun posterCounterDoesNotCountTheUnavailableCurrentItem() {
+    val items = listOf(item("current"), item("ready"))
+    val queue = playbackQueueIndices(items, poster.mode, setOf(items.first().posterKey))
+    assertEquals("0 / 1", playbackPageLabel(queue.indexOf(0), queue.size))
+    assertEquals("1 / 1", playbackPageLabel(queue.indexOf(1), queue.size))
+    assertEquals("0 / 0", playbackPageLabel(-1, 0))
+  }
+
   @Test fun fixedResumesByIdAndCannotRestoreRevokedPhotos() {
     val fixed = poster.copy(frequency = TvPlaybackFrequency.Fixed)
     val items = listOf(item("a"), item("b"))
